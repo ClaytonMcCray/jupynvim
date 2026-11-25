@@ -218,7 +218,8 @@ int main(int argc, char **argv) {
     jnv_ctx *ctx = p_open(1, &err);
     if (ctx == NULL) {
         if (err != NULL) {
-            printf("FAIL jnv_open(1): %.*s\n", (int)err->len, (const char *)err->ptr);
+            printf("FAIL jnv_open(1): %.*s\n", err->ptr != NULL ? (int)err->len : 0,
+                   err->ptr != NULL ? (const char *)err->ptr : "");
             p_buf_free(err);
         } else {
             printf("FAIL jnv_open(1) returned NULL without a message\n");
@@ -239,7 +240,7 @@ int main(int argc, char **argv) {
         out = NULL;
         st = p_call(ctx, JNV_KIND_MATH, math_req, sizeof math_req - 1, &out);
         snprintf(what, sizeof what, "jnv_call MATH \"x^2\" gives a typeset (status %d, result %.*s)", (int)st,
-                 first_line_len(out, 120), out ? (const char *)out->ptr : "");
+                 first_line_len(out, 120), (out != NULL && out->ptr != NULL) ? (const char *)out->ptr : "");
         check(st == JNV_OK && out != NULL && out->ptr != NULL && out->len >= 6 && memcmp(out->ptr, "JNM 1\n", 6) == 0,
               what);
         p_buf_free(out);
@@ -247,7 +248,8 @@ int main(int argc, char **argv) {
         out = NULL;
         st = p_call(ctx, JNV_KIND_PANIC, "boom", 4, &out);
         snprintf(what, sizeof what, "jnv_call PANIC caught (status %d, message %.*s)", (int)st,
-                 out ? (int)(out->len > 120 ? 120 : out->len) : 0, out ? (const char *)out->ptr : "");
+                 (out != NULL && out->ptr != NULL) ? (int)(out->len > 120 ? 120 : out->len) : 0,
+                 (out != NULL && out->ptr != NULL) ? (const char *)out->ptr : "");
         check(st == JNV_PANIC && buf_contains(out, "boom"), what);
         p_buf_free(out);
 

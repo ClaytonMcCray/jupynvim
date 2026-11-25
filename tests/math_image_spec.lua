@@ -625,6 +625,13 @@ run("E. macros from an earlier cell", function()
   chk("E3 \\newcommand of a name KaTeX already has (\\R) works in the next cell: an image",
     placed(v5, a5, b5, placement(buf, "e5")))
   close(buf)
+
+  buf, nb, win = open(write_nb("spaced_def", { md("e6", "$$\\def \\mysp{\\mathbf{Z}}$$"), md("e7", "$$\\mysp^2$$") }))
+  settle(nb, win)
+  local v7, a7, b7 = view(buf, nb, "e7")
+  chk("E4 \\def with whitespace before the macro name works in the next cell: an image",
+    placed(v7, a7, b7, placement(buf, "e7")))
+  close(buf)
 end)
 
 -- ── F. fallbacks ─────────────────────────────────────────────────────────
@@ -951,6 +958,38 @@ run("G. image lifetime", function()
     and (delete_all_sent() or (deletes_of(ids.g1) >= 1 and deletes_of(ids.g3) >= 1))
     and placement(buf, "g1") == nil and placement(buf, "g3") == nil and (not MI or st().slots == 0),
     vim.inspect({ st().slots }))
+
+  -- force-reopening a notebook clears its mathimage buffer state cleanly
+  local fpath_g = write_nb("force_reopen", { md("fr1", "$$p^2$$"), md("fr2", "$$q^2$$") })
+  local fbuf, fnb, fwin = open(fpath_g)
+  settle(fnb, fwin)
+  local fr_before = placement(fbuf, "fr1") and placement(fbuf, "fr1").image_id
+  local forgot = 0
+  local real_forget = MI.forget_buffer
+  MI.forget_buffer = function(b)
+    if b == fbuf then forgot = forgot + 1 end
+    return real_forget(b)
+  end
+  local ok_f, err_f = pcall(J.open, fpath_g, { force = true })
+  MI.forget_buffer = real_forget
+  local rnb = NB.get(fbuf)
+  local rwin = fbuf and vim.fn.bufwinid(fbuf) or -1
+  if rnb then settle(rnb, rwin) end
+  chk("G6 J.open(..., { force = true }) calls forget_buffer and settles cleanly on reload",
+    ok_f and forgot >= 1 and fr_before ~= nil and rnb ~= nil
+      and placement(fbuf, "fr1") ~= nil and placement(fbuf, "fr2") ~= nil,
+    ok_f and ("forgot=%d"):format(forgot) or tostring(err_f))
+
+  -- :JupynvimReset clears mathimage buffer slots and cache state
+  local slots_before = st().slots
+  vim.cmd("JupynvimReset")
+  local after_reset = st()
+  -- wait for the deferred reopen from :JupynvimReset and close it cleanly
+  vim.wait(3000, function() return next(NB.all()) ~= nil end, 20)
+  for b in pairs(NB.all()) do close(b) end
+  chk("G7 :JupynvimReset clears mathimage slots and cache records",
+    slots_before >= 2 and after_reset.slots == 0 and after_reset.records == 0,
+    vim.inspect({ slots_before, after_reset.slots, after_reset.records }))
 end)
 
 -- ── H. the fixture notebook ──────────────────────────────────────────────
@@ -1043,11 +1082,17 @@ vim.notify = function() end
 local out = {}
 local ok, err = pcall(function()
   local J = require("jupynvim")
-  J.setup({ log_level = "warn", image_renderer = "placeholder" })
+  J.setup({ log_level = "warn", image_renderer = "placeholder", math = { scale = 1.75 } })
   local N = require("jupynvim.native")
   out.up = N.available()
   local MI = require("jupynvim.notebook.mathimage")
   local H = require("jupynvim.health")
+  local probe_reqs = {}
+  local real_call = N.call
+  N.call = function(kind, req)
+    if kind == N.KIND.MATH then probe_reqs[#probe_reqs + 1] = req end
+    return real_call(kind, req)
+  end
   local function section()
     local lines = {}
     local function rec(kind) return function(m) lines[#lines + 1] = kind .. " " .. tostring(m) end end
@@ -1057,6 +1102,7 @@ local ok, err = pcall(function()
   out.lib_before = MI.status().lib
   out.first = section()
   out.lib_after = MI.status().lib
+  out.probe_req = probe_reqs[1]
   MI._S.lib = "off"
   local st = MI.status()
   out.active, out.why, out.lib_off = st.active, st.why, st.lib
@@ -1113,6 +1159,9 @@ sys.exit(p.returncode)
       or (j.lib_off == "unasked" and hline(second, "INFO ", "none has rendered yet") ~= nil))
   chk("I6 images off for the module's own reason: the section prints that reason", said == true,
     j and vim.inspect({ j.active, j.why, second }))
+  chk("I7 health._math probes with configured math.scale (1.75) while leaving S.lib unasked",
+    j ~= nil and has(j.probe_req, "\nscale 1.75\n") and j.lib_before == "unasked" and j.lib_after == "unasked",
+    j and tostring(j.probe_req))
 end)
 
 -- ── J. the UI thread ─────────────────────────────────────────────────────

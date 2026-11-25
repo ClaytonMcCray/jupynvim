@@ -25,32 +25,21 @@ local function utf8char(cp)
     0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
 end
 
--- The UTF-8 character starting at byte p. Invalid bytes come back one at a
--- time, so a walk over notebook text never loses or merges a byte.
-local function char_at(s, p)
+-- Byte length of the UTF-8 character starting at byte p. Invalid bytes come
+-- back one at a time, so a walk over notebook text never loses or merges a byte.
+local function char_len(s, p)
   local b = s:byte(p)
-  local n = 1
-  if b >= 0xC2 and b <= 0xF4 then
-    n = (b >= 0xF0 and 4) or (b >= 0xE0 and 3) or 2
-    for k = 1, n - 1 do
-      local c = s:byte(p + k)
-      if not c or c < 0x80 or c > 0xBF then
-        n = k
-        break
-      end
-    end
+  if b < 0xC2 or b > 0xF4 then return 1 end
+  local n = (b >= 0xF0 and 4) or (b >= 0xE0 and 3) or 2
+  for k = 1, n - 1 do
+    local c = s:byte(p + k)
+    if not c or c < 0x80 or c > 0xBF then return k end
   end
-  return s:sub(p, p + n - 1)
+  return n
 end
 
-local function chars(s)
-  local list, p = {}, 1
-  while p <= #s do
-    local c = char_at(s, p)
-    list[#list + 1] = c
-    p = p + #c
-  end
-  return list
+local function char_at(s, p)
+  return s:sub(p, p + char_len(s, p) - 1)
 end
 
 local function set(list)
@@ -345,8 +334,15 @@ function M.tokenize(tex)
       while q <= n and WS[tex:byte(q)] do q = q + 1 end
       toks[#toks + 1] = { t = "sp", v = tex:sub(p, q - 1) }
       p = q
-    elseif b == 37 then -- `%` starts a TeX comment that runs to the end
-      break
+    elseif b == 37 then -- `%` comments to end of line; skip leading blanks on next line
+      local nl = tex:find("\n", p + 1, true)
+      if not nl then break end
+      p = nl + 1
+      while p <= n do
+        local nb = tex:byte(p)
+        if nb ~= 32 and nb ~= 9 and nb ~= 13 then break end
+        p = p + 1
+      end
     else
       local c = char_at(tex, p)
       toks[#toks + 1] = { t = "char", v = c }
@@ -437,14 +433,17 @@ end
 
 -- Spaces collapse into one pending gap that is written only between two
 -- pieces of output, never after an opening bracket or before a closing one.
--- Non-ASCII opening brackets: no gap after them, like `(`. `‖` and `|` open
--- and close alike, so they are left out.
-local OPEN_GLYPH = set({ "⟨", "⌊", "⌈", "⌜", "⟮" })
+-- Non-ASCII brackets: no gap after an opener or before a closer, like `(` / `)`.
+-- `‖` and `|` open and close alike, so they are left out.
+local OPEN_GLYPH = set({ "⟨", "⌊", "⌈", "⌜", "⌞", "⟮" })
+local CLOSE_GLYPH = set({ "⟩", "⌋", "⌉", "⌝", "⌟", "⟯" })
 
 local function emit(st, s)
   if s == "" then return end
   local first = s:sub(1, 1)
-  if first ~= ")" and first ~= "]" and first ~= "}" and st.gap > 0 and st.last then
+  local closed = first == ")" or first == "]" or first == "}"
+    or (first:byte() >= 0x80 and CLOSE_GLYPH[char_at(s, 1)])
+  if not closed and st.gap > 0 and st.last then
     local last = st.last
     local opened = last == "(" or last == "[" or last == "{"
       or (last:byte() >= 0x80 and OPEN_GLYPH[tail(st)])
@@ -497,15 +496,24 @@ local function read_opt(toks, i)
 end
 
 local function one_char(s)
-  return s ~= "" and #char_at(s, 1) == #s
+  return s ~= "" and char_len(s, 1) == #s
 end
 
 local function all_in(s, map)
-  local out = {}
-  for _, c in ipairs(chars(s)) do
-    local g = map[c]
+  local n = #s
+  if n == 0 then return "" end
+  local clen = char_len(s, 1)
+  local g1 = map[s:sub(1, clen)]
+  if not g1 then return nil end
+  if clen == n then return g1 end
+  local out = { g1 }
+  local p = clen + 1
+  while p <= n do
+    clen = char_len(s, p)
+    local g = map[s:sub(p, p + clen - 1)]
     if not g then return nil end
     out[#out + 1] = g
+    p = p + clen
   end
   return table.concat(out)
 end
@@ -551,40 +559,91 @@ end
 
 -- A combining mark (U+0300-U+036F, U+20D0-U+20FF): two-byte CC 80..CD AF,
 -- three-byte E2 83 90..E2 83 BF.
-local function is_mark(c)
-  local b1, b2, b3 = c:byte(1, 3)
-  if #c == 2 then return (b1 == 0xCC) or (b1 == 0xCD and b2 <= 0xAF) end
-  return #c == 3 and b1 == 0xE2 and b2 == 0x83 and b3 >= 0x90
+local function is_mark_at(s, p, len)
+  if len == 2 then
+    local b1, b2 = s:byte(p, p + 1)
+    return b1 == 0xCC or (b1 == 0xCD and b2 <= 0xAF)
+  end
+  if len == 3 then
+    local b1, b2, b3 = s:byte(p, p + 2)
+    return b1 == 0xE2 and b2 == 0x83 and b3 >= 0x90
+  end
+  return false
+end
+
+local function same_bytes(s, p, len, t)
+  if len ~= #t then return false end
+  for k = 0, len - 1 do
+    if s:byte(p + k) ~= t:byte(k + 1) then return false end
+  end
+  return true
 end
 
 -- The mark goes after each base char and the marks already on it, once per
 -- char: `\hat{\hat{x}}` is x + one U+0302, so nesting never multiplies output.
+-- Untouched spans copy lazily so already-marked input allocates nothing.
 local function accent(s, mark)
-  local out, n, open, has = {}, 0, false, false
-  local function close()
+  local out, n, last = nil, 0, 1
+  local open, has = false, false
+  local function close(at)
     if open and not has then
+      if not out then out = {} end
+      if at > last then
+        n = n + 1
+        out[n] = s:sub(last, at - 1)
+      end
       n = n + 1
       out[n] = mark
+      last = at
     end
   end
-  for _, c in ipairs(chars(s)) do
-    if is_mark(c) then
-      if c == mark then has = true end
+  local p, len_s = 1, #s
+  while p <= len_s do
+    local clen = char_len(s, p)
+    if is_mark_at(s, p, clen) then
+      if same_bytes(s, p, clen, mark) then has = true end
     else
-      close()
+      close(p)
       open, has = true, false
     end
-    n = n + 1
-    out[n] = c
+    p = p + clen
   end
-  close()
+  close(len_s + 1)
+  if not out then return s end
+  if last <= len_s then
+    n = n + 1
+    out[n] = s:sub(last)
+  end
   return table.concat(out, "", 1, n)
 end
 
+-- Font alphabets map ASCII letters/digits only; multi-byte characters pass
+-- through untouched, and unmodified input returns `s` with zero allocations.
 local function map_chars(s, map)
-  local out = {}
-  for _, c in ipairs(chars(s)) do out[#out + 1] = map[c] or c end
-  return table.concat(out)
+  local out, n, last = nil, 0, 1
+  local p, len_s = 1, #s
+  while p <= len_s do
+    local b = s:byte(p)
+    local clen = b < 0x80 and 1 or char_len(s, p)
+    local rep = clen == 1 and map[s:sub(p, p)] or nil
+    if rep then
+      if not out then out = {} end
+      if p > last then
+        n = n + 1
+        out[n] = s:sub(last, p - 1)
+      end
+      n = n + 1
+      out[n] = rep
+      last = p + 1
+    end
+    p = p + clen
+  end
+  if not out then return s end
+  if last <= len_s then
+    n = n + 1
+    out[n] = s:sub(last)
+  end
+  return table.concat(out, "", 1, n)
 end
 
 -- True when a row break is the last thing on its line or in its group, so a
@@ -919,30 +978,54 @@ render_seq = function(toks, i, stop, mode)
 end
 
 -- render runs per cell on every edit; most math repeats between edits.
-local cache, cache_n = {}, 0
+local cache, cache_n, cache_bytes = {}, 0, 0
 local CACHE_MAX = 512
+local CACHE_MAX_BYTES = 1048576
+local CACHE_ENTRY_MAX = 16384
+
+local function render_once(tex)
+  depth = 0
+  arg_ctx = false
+  budget = 8 * #tex + 256
+  local s = render_seq(M.tokenize(tex), 1, nil, "math")
+  return vim.trim(s)
+end
+
+-- Unguarded single render pass (propagates renderer/budget errors while
+-- always restoring module state).
+function M._render_raw(tex)
+  if type(tex) ~= "string" then tex = tostring(tex or "") end
+  local ok, out = pcall(render_once, tex)
+  depth = 0
+  arg_ctx = false
+  budget = math.huge
+  if not ok then error(out, 0) end
+  return out
+end
+
+function M._cache_stats()
+  return cache_n, cache_bytes
+end
 
 function M.render(tex)
   if type(tex) ~= "string" then tex = tostring(tex or "") end
   local hit = cache[tex]
   if hit then return hit end
-  local ok, out = pcall(function()
-    depth = 0
-    budget = 8 * #tex + 256
-    local s = render_seq(M.tokenize(tex), 1, nil, "math")
-    return vim.trim(s)
-  end)
-  budget = math.huge
+  local ok, out = pcall(M._render_raw, tex)
   -- A renderer bug, or output past the budget, must never break the markdown
   -- view: show the source. Failures are not cached.
   -- Neovim cuts virt_text at a NUL byte; show it as a visible placeholder.
   if not ok or type(out) ~= "string" then return (vim.trim(tex):gsub("%z", "\u{2400}")) end
   out = out:gsub("%z", "\u{2400}")
-  if cache_n >= CACHE_MAX then
-    cache, cache_n = {}, 0
+  local entry_bytes = #tex + #out
+  if entry_bytes <= CACHE_ENTRY_MAX then
+    if cache_n >= CACHE_MAX or cache_bytes + entry_bytes > CACHE_MAX_BYTES then
+      cache, cache_n, cache_bytes = {}, 0, 0
+    end
+    cache[tex] = out
+    cache_n = cache_n + 1
+    cache_bytes = cache_bytes + entry_bytes
   end
-  cache[tex] = out
-  cache_n = cache_n + 1
   return out
 end
 

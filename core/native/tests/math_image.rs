@@ -537,3 +537,41 @@ fn cell_answers_or_says_no_terminal() {
     assert_eq!((st, out.as_slice()), (ERR, &b"math cell: no input is expected"[..]));
     unsafe { jnv_close(ctx) };
 }
+
+#[test]
+fn zero_rules_operators_and_nonumber_through_the_boundary() {
+    let _l = start();
+    let ctx = open(1);
+
+    for tex in [r"\rule{0pt}{1em}", r"\rule{1em}{0pt}", r"\rule{0pt}{0pt}"] {
+        let (st, out) = call(ctx, KIND_MATH, &req(tex));
+        assert_eq!(st, OK, "{tex}: {}", String::from_utf8_lossy(&out));
+        let (_, _, _, _, _, png) = parse_response(&out);
+        let (_, _, px) = decode_png(&png);
+        assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 0), "{tex} should have no ink");
+    }
+    let (st, out) = call(ctx, KIND_MATH, &req(r"\hspace*{1em}"));
+    assert_eq!(st, ERR);
+    assert_eq!(out, b"math: empty: nothing to draw");
+
+    let (st, out) = call(ctx, KIND_MATH, &req(r"\vdots"));
+    assert_eq!(st, OK, "{}", String::from_utf8_lossy(&out));
+
+    let (st, out) = call(ctx, KIND_MATH, &req(r"\begin{eqnarray} a &=& b \nonumber \\ c &=& d \notag \end{eqnarray}"));
+    assert_eq!(st, OK, "{}", String::from_utf8_lossy(&out));
+
+    let (st, out) = call(ctx, KIND_MATH, &request(
+        (14, 30),
+        (100, 60),
+        br"\verb|\def\foo{x}| \DeclareMathOperator{\op}{\mbox{a}\label{q}}",
+        br"\op(y)",
+    ));
+    assert_eq!(st, OK, "{}", String::from_utf8_lossy(&out));
+
+    // `\foo` inside `\verb|...|` in the prelude is not defined.
+    let (st, out) = call(ctx, KIND_MATH, &request((14, 30), (100, 60), br"\verb|\def\foo{x}|", br"\foo"));
+    assert_eq!(st, ERR);
+    assert!(String::from_utf8_lossy(&out).starts_with("math: parse: "));
+
+    unsafe { jnv_close(ctx) };
+}

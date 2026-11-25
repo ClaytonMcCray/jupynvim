@@ -78,62 +78,6 @@ local function conceal_range(buf, ns, lnum, start_col, end_col, char)
   })
 end
 
--- Scan a line for [text](url) links with BALANCED brackets, so link text
--- like "[[link]]" (brackets inside the label) parses. Returns a list of
--- { start, text_close, stop, text, url } with 1-based byte positions of
--- the opening '[', the closing ']' and the closing ')'.
--- Byte position of the bracket matching each opener, via one stack pass.
--- Equal to scanning forward from the opener until the depth returns to 0,
--- without that scan's O(n^2) on `[[[[...`.
-local function match_pairs(line, open, close)
-  local match, stack = {}, {}
-  local i = 1
-  while true do
-    i = line:find(open == "[" and "[%[%]]" or "[()]", i)
-    if not i then break end
-    if line:byte(i) == open:byte() then
-      stack[#stack + 1] = i
-    elseif #stack > 0 then
-      match[stack[#stack]] = i
-      stack[#stack] = nil
-    end
-    i = i + 1
-  end
-  return match
-end
-
-local function find_links(line)
-  local links = {}
-  if not line:find("[", 1, true) then return links end
-  local bmatch = match_pairs(line, "[", "]")
-  local pmatch
-  local i = 1
-  while true do
-    i = line:find("[", i, true)
-    if not i then break end
-    local close = bmatch[i]
-    local j = close and close + 1
-    if j and line:byte(j) == 40 then
-      pmatch = pmatch or match_pairs(line, "(", ")")
-      local k = pmatch[j]
-      if k then
-        table.insert(links, {
-          start = i, text_close = close, stop = k,
-          text = line:sub(i + 1, close - 1),
-          url = line:sub(j + 1, k - 1),
-        })
-        i = k + 1
-      else
-        i = i + 1
-      end
-    else
-      i = i + 1
-    end
-  end
-  return links
-end
-M.find_links = find_links
-
 -- Index of the last span (sorted, disjoint, 1-based inclusive ranges) whose
 -- start is <= p, or 0. Binary search, so per-match guards stay O(log n).
 local function last_start_le(spans, p)
@@ -151,38 +95,158 @@ local function last_start_le(spans, p)
   return found
 end
 
--- Is byte p inside one of `spans`?
-local function in_spans(spans, p)
-  local i = last_start_le(spans, p)
-  return i > 0 and spans[i].stop >= p
-end
-
 -- Does [a, b] overlap one of `spans`?
 local function overlaps_spans(spans, a, b)
   local i = last_start_le(spans, b)
   return i > 0 and spans[i].stop >= a
 end
 
+-- Scan a line for [text](url) links with BALANCED brackets, so link text
+-- like "[[link]]" (brackets inside the label) parses. Returns a list of
+-- { start, text_close, stop, text, url } with 1-based byte positions of
+-- the opening '[', the closing ']' and the closing ')'.
+-- Byte position of the bracket matching each opener, via one stack pass.
+-- Equal to scanning forward from the opener until the depth returns to 0,
+-- without that scan's O(n^2) on `[[[[...`. Brackets inside `skip_spans`
+-- (sorted, disjoint) are ignored.
+local function match_pairs(line, open, close, skip_spans)
+  local match, stack = {}, {}
+  local ob, cb = open:byte(), close:byte()
+  local si, sn = 1, skip_spans and #skip_spans or 0
+  local top = 0
+  local i, n = 1, #line
+  while i <= n do
+    if si <= sn then
+      while si <= sn and skip_spans[si].stop < i do si = si + 1 end
+    end
+    if si <= sn and skip_spans[si].start <= i then
+      i = skip_spans[si].stop + 1
+    else
+      local b = line:byte(i)
+      if b == ob then
+        top = top + 1
+        stack[top] = i
+      elseif b == cb and top > 0 then
+        match[stack[top]] = i
+        top = top - 1
+      end
+      i = i + 1
+    end
+  end
+  return match
+end
+
+local function find_links(line, math_spans, code_spans)
+  local links = {}
+  if not line:find("[", 1, true) then return links end
+  if math_spans == nil then
+    math_spans, _, code_spans = M.find_math_spans(line)
+  end
+  code_spans = code_spans or {}
+  local bmatch = match_pairs(line, "[", "]", code_spans)
+  local bmatch_raw, pmatch
+  local dropped_code_stop = 0
+  local mi, mn = 1, #math_spans
+  local ci, cn = 1, #code_spans
+  local i = 1
+  while true do
+    i = line:find("[", i, true)
+    if not i then break end
+    while mi <= mn and math_spans[mi].stop < i do mi = mi + 1 end
+    if mi <= mn and math_spans[mi].start <= i then
+      i = math_spans[mi].stop + 1
+    else
+      while ci <= cn and code_spans[ci].stop < i do ci = ci + 1 end
+      if ci <= cn and code_spans[ci].start <= i then
+        i = code_spans[ci].stop + 1
+      else
+        local close
+        if i <= dropped_code_stop then
+          bmatch_raw = bmatch_raw or match_pairs(line, "[", "]")
+          close = bmatch_raw[i]
+        else
+          close = bmatch[i]
+        end
+        local j = close and close + 1
+        if j and line:byte(j) == 40 then
+          pmatch = pmatch or match_pairs(line, "(", ")")
+          local k = pmatch[j]
+          if k then
+            links[#links + 1] = {
+              start = i, text_close = close, stop = k,
+              text = line:sub(i + 1, close - 1),
+              url = line:sub(j + 1, k - 1),
+            }
+            -- Advance past spans starting at or before `k`: spans inside the
+            -- label are already behind `k`, and spans crossing `](url)` will be
+            -- dropped by filter_against_links so they must not hide later links.
+            while mi <= mn and math_spans[mi].start <= k do mi = mi + 1 end
+            while ci <= cn and code_spans[ci].start <= k do
+              if code_spans[ci].stop > k then
+                dropped_code_stop = math.max(dropped_code_stop, code_spans[ci].stop)
+              end
+              ci = ci + 1
+            end
+            i = k + 1
+          else
+            i = i + 1
+          end
+        else
+          i = i + 1
+        end
+      end
+    end
+  end
+  return links
+end
+M.find_links = find_links
+
+-- Drop items whose span crosses or sits inside a link's concealed `](url)`
+-- tail, keeping spans that sit wholly inside the visible link label. Both
+-- lists are sorted and disjoint: one linear merge walk.
+local function filter_against_links(items, links)
+  if #links == 0 or #items == 0 then return items end
+  local out = {}
+  local li = 1
+  for _, sp in ipairs(items) do
+    while links[li] and links[li].stop < sp.start do li = li + 1 end
+    local l = links[li]
+    if not (l and l.start <= sp.stop and sp.stop >= l.text_close) then
+      out[#out + 1] = sp
+    end
+  end
+  return out
+end
+
 -- The link under byte column `col` (1-based) in `line`, or the first link
--- on the line as a fallback. Used by the gx mapping. Autolinks and bare
--- URLs that overlap a math span are ignored: the screen shows the math
--- rendering there, not that URL. Explicit [text](url) links win over math
--- (as in inline_styling) and are checked first.
+-- on the line as a fallback. Used by the gx mapping. Links, autolinks and
+-- bare URLs inside math or code spans are ignored: the screen shows the
+-- math or code rendering there, not a clickable URL. Explicit [text](url)
+-- links outside math and code are checked first.
 function M.link_at(line, col)
-  local links = find_links(line)
+  local spans, _, code = M.find_math_spans(line)
+  local links = find_links(line, spans, code)
   for _, l in ipairs(links) do
     if col >= l.start and col <= l.stop then return l end
   end
-  local spans = M.find_math_spans(line)
+  -- Match inline_styling: spans dropped by a link's `](url)` tail do not
+  -- hide visible autolinks or bare URLs later on the line.
+  spans = filter_against_links(spans, links)
+  code = filter_against_links(code, links)
   -- autolink <http://...>
   for a, url, b in line:gmatch("()<(%a[%w+.-]*://[^>%s]+)>()") do
-    if col >= a and col < b and not overlaps_spans(spans, a, b - 1) then
+    if col >= a and col < b
+       and not overlaps_spans(spans, a, b - 1)
+       and not overlaps_spans(code, a, b - 1) then
       return { url = url }
     end
   end
   -- bare URL under cursor
   for a, url in line:gmatch("()(%a[%w+.-]*://[%w%-._~:/?#%[%]@!$&'()*+,;=%%]+)") do
-    if col >= a and col < a + #url and not overlaps_spans(spans, a, a + #url - 1) then
+    local stop = a + #url - 1
+    if col >= a and col <= stop
+       and not overlaps_spans(spans, a, stop)
+       and not overlaps_spans(code, a, stop) then
       return { url = url }
     end
   end
@@ -195,10 +259,19 @@ end
 -- scan.rs `scan_text`/`dollar`/`inline_dollar`) so it can replace this walk
 -- later. Byte compares and plain finds only: notebook text is never used as
 -- a Lua pattern.
-local BT, BS, DOLLAR, LPAREN, LBRACK = 96, 92, 36, 40, 91
+local BT, BS, DOLLAR, LPAREN, LBRACK, LT, GT, SLASH, COLON, DASH, PLUS, DOT =
+  96, 92, 36, 40, 91, 60, 62, 47, 58, 45, 43, 46
 
 local function is_ws(b)
   return b == 32 or b == 9 or b == 10 or b == 11 or b == 12 or b == 13
+end
+
+local function is_alpha(b)
+  return b and ((b >= 65 and b <= 90) or (b >= 97 and b <= 122))
+end
+
+local function is_alnum(b)
+  return b and ((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57))
 end
 
 local function run_len(line, i, b)
@@ -328,12 +401,55 @@ local function inline_dollar(line, k)
   return nil
 end
 
+-- End position (1-based, byte after closing `>`) of an HTML comment, tag or
+-- angle-bracket autolink starting at `<` (`k`), or nil. Uses non-backtracking
+-- scans that stop at `<` so repeated unclosed tags stay O(n).
+local function match_markup(line, k, n, memo)
+  if line:sub(k, k + 3) == "<!--" then
+    local e = memo_find(line, "-->", k + 4, memo)
+    return e and (e + 3) or (n + 1)
+  end
+  local p = k + 1
+  -- `<` `/`? name, then whitespace and anything up to `>`, or `/`? `>`
+  local q = line:byte(p) == SLASH and (p + 1) or p
+  if is_alpha(line:byte(q)) then
+    local r = q + 1
+    while true do
+      local b = line:byte(r)
+      if not (is_alnum(b) or b == DASH) then break end
+      r = r + 1
+    end
+    if is_ws(line:byte(r)) then
+      local t = line:find("[<>]", r + 1)
+      if t and line:byte(t) == GT then return t + 1 end
+    else
+      local t = line:byte(r) == SLASH and (r + 1) or r
+      if line:byte(t) == GT then return t + 1 end
+    end
+  end
+  -- `<` scheme `:` then non-whitespace/non-angle bytes up to `>`
+  if is_alpha(line:byte(p)) then
+    local r = p + 1
+    while true do
+      local b = line:byte(r)
+      if not (is_alnum(b) or b == PLUS or b == DOT or b == DASH) then break end
+      r = r + 1
+    end
+    if line:byte(r) == COLON then
+      local t = line:find("[<>%s]", r + 1)
+      if t and line:byte(t) == GT then return t + 1 end
+    end
+  end
+  return nil
+end
+
 -- Math spans of one line, left to right: { start, stop, inner, display }
 -- with 1-based inclusive byte positions of the whole delimited span (the
 -- find_links convention). `escaped` lists the `\` of every `\$` outside math
--- and code spans, so the renderer can hide the backslash.
+-- and code spans, so the renderer can hide the backslash. `code` lists the
+-- closed backtick code spans `{ start, stop, len }` seen in the same pass.
 function M.find_math_spans(line)
-  local spans, escaped = {}, {}
+  local spans, escaped, code = {}, {}, {}
   local n = #line
   local k = 1
   -- per-call memo of failed closer searches (see aligned_close/memo_find)
@@ -347,7 +463,14 @@ function M.find_math_spans(line)
       -- a code span is skipped whole; an unclosed run is literal
       local len = run_len(line, k, BT)
       local close = backtick_close(line, k + len, len, memo)
-      k = close and (close + len) or (k + len)
+      if close then
+        code[#code + 1] = { start = k, stop = close + len - 1, len = len }
+        k = close + len
+      else
+        k = k + len
+      end
+    elseif c == LT then
+      k = match_markup(line, k, n, memo) or (k + 1)
     elseif c == BS then
       local d = line:byte(k + 1)
       local nk = k + 2
@@ -421,7 +544,7 @@ function M.find_math_spans(line)
       k = k + 1
     end
   end
-  return spans, escaped
+  return spans, escaped, code
 end
 
 -- One source line of display math. Row count never changes (one source line
@@ -479,12 +602,70 @@ local function math_closer_line(buf, ns, lnum, raw, tex, de)
   set_mark(buf, ns, lnum, 0, opts)
 end
 
--- `all_spans`/`escaped` are find_math_spans(line) when the caller already
--- has them (apply_line); otherwise they are computed here.
-local function inline_styling(buf, ns, lnum, line, all_spans, escaped)
-  -- Links FIRST (balanced-bracket scan), marking their spans so emphasis
-  -- regexes don't fire inside URLs.
-  local links = find_links(line)
+local MASK_ONES = {}
+local function ones(n)
+  if n <= 64 then
+    local s = MASK_ONES[n]
+    if not s then
+      s = string.rep("\1", n)
+      MASK_ONES[n] = s
+    end
+    return s
+  end
+  return string.rep("\1", n)
+end
+
+-- Replace sorted ranges from `spans`, `code`, and link URL tails
+-- `[l.text_close, l.stop]` 1:1 with `\1` so emphasis/bold/strike patterns
+-- skip their contents without shifting byte offsets.
+local function mask_ranges(line, spans, code, links)
+  if #spans == 0 and #code == 0 and #links == 0 then return line end
+  local parts = {}
+  local pos = 1
+  local si, ci, li = 1, 1, 1
+  local ns, nc, nl = #spans, #code, #links
+  while si <= ns or ci <= nc or li <= nl do
+    local a, b
+    local sa = si <= ns and spans[si].start or nil
+    local ca = ci <= nc and code[ci].start or nil
+    local la = li <= nl and links[li].text_close or nil
+    if sa and (not ca or sa <= ca) and (not la or sa <= la) then
+      a, b = sa, spans[si].stop
+      si = si + 1
+    elseif ca and (not la or ca <= la) then
+      a, b = ca, code[ci].stop
+      ci = ci + 1
+    else
+      a, b = la, links[li].stop
+      li = li + 1
+    end
+    if a > pos then
+      parts[#parts + 1] = line:sub(pos, a - 1)
+    elseif a < pos then
+      a = pos
+    end
+    if b >= a then
+      parts[#parts + 1] = ones(b - a + 1)
+      pos = b + 1
+    end
+  end
+  if pos <= #line then
+    parts[#parts + 1] = line:sub(pos)
+  end
+  return table.concat(parts)
+end
+
+-- `all_spans`/`escaped`/`code_spans` are find_math_spans(line) when the
+-- caller already has them (apply_line); otherwise they are computed here.
+local function inline_styling(buf, ns, lnum, line, all_spans, escaped, code_spans)
+  if not all_spans then
+    all_spans, escaped, code_spans = M.find_math_spans(line)
+  else
+    escaped = escaped or {}
+    code_spans = code_spans or {}
+  end
+  -- Links FIRST (balanced-bracket scan, ignoring `[` inside math or code).
+  local links = find_links(line, all_spans, code_spans)
   for _, l in ipairs(links) do
     local img = l.start > 1 and line:sub(l.start - 1, l.start - 1) == "!"
     -- conceal "[", show text as link, conceal "](url)"
@@ -499,108 +680,88 @@ local function inline_styling(buf, ns, lnum, line, all_spans, escaped)
       priority = 105,
     })
   end
-  -- Math spans next; a link wins over a math span it overlaps, so
-  -- `[t](http://x/$a$)` keeps its link rendering.
-  if not all_spans then all_spans, escaped = M.find_math_spans(line) end
-  -- Both lists are sorted and disjoint: one merge walk.
-  local spans = {}
-  local li = 1
-  for _, sp in ipairs(all_spans) do
-    while links[li] and links[li].stop < sp.start do li = li + 1 end
-    local l = links[li]
-    if not (l and l.start <= sp.stop) then spans[#spans + 1] = sp end
-  end
-  -- A markup match whose opening or closing delimiter sits inside math is
-  -- not markup (`$a_1 * b_2 * c_3$`). A match that merely contains a whole
-  -- math span (`*see $x$ here*`) still styles. Binary search per check.
-  local function in_math(a, b) return in_spans(spans, a) or in_spans(spans, b) end
+  -- Keep math and code spans inside link labels, dropping any that collide
+  -- with a link's concealed `](url)` tail.
+  local spans = filter_against_links(all_spans, links)
+  local code = filter_against_links(code_spans, links)
 
   -- Autolinks <http://...>
-  for a, url in line:gmatch("()<(%a[%w+.-]*://[^>%s]+)>") do
-    if not in_math(a, a + #url + 1) then
-      conceal_range(buf, ns, lnum, a - 1, a, "")
-      set_mark(buf, ns, lnum, a, { end_col = a + #url, hl_group = HL.Link, hl_mode = "combine" })
-      conceal_range(buf, ns, lnum, a + #url, a + #url + 1, "")
+  if line:find("://", 1, true) then
+    for a, url in line:gmatch("()<(%a[%w+.-]*://[^>%s]+)>") do
+      local stop = a + #url + 1
+      if not overlaps_spans(spans, a, stop)
+         and not overlaps_spans(code, a, stop)
+         and not overlaps_spans(links, a, stop) then
+        conceal_range(buf, ns, lnum, a - 1, a, "")
+        set_mark(buf, ns, lnum, a, { end_col = a + #url, hl_group = HL.Link, hl_mode = "combine" })
+        conceal_range(buf, ns, lnum, a + #url, stop, "")
+      end
     end
   end
-  -- Bold **text** and __text__. A match rejected for math resumes one byte
-  -- later, so markup after the math span is still found.
-  for _, pat in ipairs({ "%*%*[^%*]+%*%*", "__[^_]+__" }) do
-    local s = 1
-    while true do
-      local a, b = line:find(pat, s)
-      if not a then break end
-      if in_math(a, b) then
-        s = a + 1
-      else
+
+  if line:find("[*_~]") then
+    local masked = mask_ranges(line, spans, code, links)
+    local has_star = masked:find("*", 1, true) ~= nil
+    local has_under = masked:find("_", 1, true) ~= nil
+    local has_tilde = masked:find("~", 1, true) ~= nil
+
+    local function style_pair(pat, hl)
+      local s = 1
+      while true do
+        local a, b = masked:find(pat, s)
+        if not a then break end
         conceal_range(buf, ns, lnum, a - 1, a + 1, "")
-        set_mark(buf, ns, lnum, a + 1, { end_col = b - 2, hl_group = HL.Bold, hl_mode = "combine" })
+        set_mark(buf, ns, lnum, a + 1, { end_col = b - 2, hl_group = hl, hl_mode = "combine" })
         conceal_range(buf, ns, lnum, b - 2, b, "")
         s = b + 1
       end
     end
-  end
-  -- Strikethrough ~~text~~
-  local s = 1
-  while true do
-    local a, b = line:find("~~[^~]+~~", s)
-    if not a then break end
-    if in_math(a, b) then
-      s = a + 1
-    else
-      conceal_range(buf, ns, lnum, a - 1, a + 1, "")
-      set_mark(buf, ns, lnum, a + 1, { end_col = b - 2, hl_group = HL.Strike, hl_mode = "combine" })
-      conceal_range(buf, ns, lnum, b - 2, b, "")
-      s = b + 1
-    end
-  end
-  -- Italic *text* (single asterisks; require non-* neighbours to avoid bold/list overlap)
-  s = 1
-  while true do
-    local a, b = line:find("([^%*])%*([^%*\n][^%*\n]-)%*", s)
-    if not a then break end
-    local star1 = a + 1
-    local inner_end = b
-    if in_math(star1, inner_end) then
-      s = star1 + 1
-    else
-      conceal_range(buf, ns, lnum, star1 - 1, star1, "")
-      set_mark(buf, ns, lnum, star1, { end_col = inner_end - 1, hl_group = HL.Em, hl_mode = "combine" })
-      conceal_range(buf, ns, lnum, inner_end - 1, inner_end, "")
-      s = b + 1
-    end
-  end
-  -- Italic _text_ (word-boundary guarded so snake_case identifiers survive)
-  s = 1
-  while true do
-    local a, b = line:find("_[^_%s][^_]-_", s)
-    if not a then break end
-    if in_math(a, b) then
-      s = a + 1
-    else
-      local prev = a > 1 and line:sub(a - 1, a - 1) or " "
-      local nxt = line:sub(b + 1, b + 1)
-      if not prev:match("[%w_]") and not nxt:match("[%w_]") then
-        conceal_range(buf, ns, lnum, a - 1, a, "")
-        set_mark(buf, ns, lnum, a, { end_col = b - 1, hl_group = HL.Em, hl_mode = "combine" })
-        conceal_range(buf, ns, lnum, b - 1, b, "")
+
+    -- Bold **text**, __text__, and strikethrough ~~text~~
+    if has_star then style_pair("%*%*[^%*]+%*%*", HL.Bold) end
+    if has_under then style_pair("__[^_]+__", HL.Bold) end
+    if has_tilde then style_pair("~~[^~]+~~", HL.Strike) end
+    -- Italic *text* (single asterisks; require non-* neighbours to avoid bold/list overlap)
+    if has_star then
+      local s = 1
+      while true do
+        local a, b = masked:find("([^%*])%*([^%*\n][^%*\n]-)%*", s)
+        if not a then break end
+        local star1 = a + 1
+        local inner_end = b
+        conceal_range(buf, ns, lnum, star1 - 1, star1, "")
+        set_mark(buf, ns, lnum, star1, { end_col = inner_end - 1, hl_group = HL.Em, hl_mode = "combine" })
+        conceal_range(buf, ns, lnum, inner_end - 1, inner_end, "")
+        s = b + 1
       end
-      s = b + 1
+    end
+    -- Italic _text_ (word-boundary guarded on raw `line` so snake_case stays
+    -- literal while `$x$_em_` and `_$x$_` still style)
+    if has_under then
+      local s = 1
+      while true do
+        local a, b = masked:find("_[^_%s][^_]-_", s)
+        if not a then break end
+        local prev = a > 1 and line:sub(a - 1, a - 1) or " "
+        local nxt = line:sub(b + 1, b + 1)
+        if not prev:match("[%w_]") and not nxt:match("[%w_]") then
+          conceal_range(buf, ns, lnum, a - 1, a, "")
+          set_mark(buf, ns, lnum, a, { end_col = b - 1, hl_group = HL.Em, hl_mode = "combine" })
+          conceal_range(buf, ns, lnum, b - 1, b, "")
+        end
+        s = b + 1
+      end
     end
   end
-  -- Inline code `text`
-  s = 1
-  while true do
-    local a, b = line:find("`([^`]+)`", s)
-    if not a then break end
-    if in_math(a, b) then
-      s = a + 1
-    else
-      conceal_range(buf, ns, lnum, a - 1, a, "")
-      set_mark(buf, ns, lnum, a, { end_col = b - 1, hl_group = HL.Code, hl_mode = "combine" })
-      conceal_range(buf, ns, lnum, b - 1, b, "")
-      s = b + 1
+  -- Inline code spans (CommonMark backtick runs)
+  for _, cs in ipairs(code) do
+    local inner_start = cs.start - 1 + cs.len
+    local inner_end = cs.stop - cs.len
+    conceal_range(buf, ns, lnum, cs.start - 1, inner_start, "")
+    if inner_start < inner_end then
+      set_mark(buf, ns, lnum, inner_start, { end_col = inner_end, hl_group = HL.Code, hl_mode = "combine" })
     end
+    conceal_range(buf, ns, lnum, inner_end, cs.stop, "")
   end
   -- Math: the whole delimited span is concealed and the rendering drawn
   -- inline in its place. A render of "" falls back to the trimmed source so
@@ -617,19 +778,31 @@ local function inline_styling(buf, ns, lnum, line, all_spans, escaped)
       priority = 105,
     })
   end
-  -- `\$` is a literal dollar: hide the backslash, keep the `$`
+  -- `\$` is a literal dollar: hide the backslash, keep the `$` (skipping any
+  -- escape inside a link's already-concealed `](url)` tail).
+  local li = 1
   for _, pos in ipairs(escaped) do
-    conceal_range(buf, ns, lnum, pos - 1, pos, "")
+    while links[li] and links[li].stop < pos do li = li + 1 end
+    local l = links[li]
+    if not (l and pos >= l.text_close and pos <= l.stop) then
+      conceal_range(buf, ns, lnum, pos - 1, pos, "")
+    end
   end
 end
 
 -- `on_display`, when given, is offered a line that is one display span
 -- alone: on_display(inner, lnum) returns true when it drew the line itself.
-local function apply_line(buf, ns, lnum, raw, on_display)
+-- `spans`/`escaped`/`code` reuse a prior find_math_spans(raw) scan when present.
+local function apply_line(buf, ns, lnum, raw, on_display, spans, escaped, code)
   if raw == "" then return end
   -- A line that is exactly one display span ($$..$$ or \[..\]) renders as
   -- a block line; mid-paragraph display spans go through inline_styling.
-  local spans, escaped = M.find_math_spans(raw)
+  if not spans then
+    spans, escaped, code = M.find_math_spans(raw)
+  else
+    escaped = escaped or {}
+    code = code or {}
+  end
   if #spans == 1 and spans[1].display
      and trim(raw) == raw:sub(spans[1].start, spans[1].stop) then
     if on_display and on_display(spans[1].inner, lnum) then return end
@@ -660,7 +833,7 @@ local function apply_line(buf, ns, lnum, raw, on_display)
       virt_lines = { { { " ", "Normal" } } },
       virt_lines_above = true,
     })
-    inline_styling(buf, ns, lnum, raw, spans, escaped)
+    inline_styling(buf, ns, lnum, raw, spans, escaped, code)
     return
   end
   -- HR — fully conceal the line (no decoration). Render-markdown convention.
@@ -676,7 +849,7 @@ local function apply_line(buf, ns, lnum, raw, on_display)
   -- Quote: ^> text
   if raw:match("^>%s*") then
     set_mark(buf, ns, lnum, 0, { line_hl_group = HL.Quote, priority = 90 })
-    inline_styling(buf, ns, lnum, raw, spans, escaped)
+    inline_styling(buf, ns, lnum, raw, spans, escaped, code)
     return
   end
   -- Bullet list (with GitHub task-list checkboxes). Overlay WITHOUT
@@ -705,14 +878,14 @@ local function apply_line(buf, ns, lnum, raw, on_display)
         set_mark(buf, ns, lnum, box_e, { end_col = #raw, hl_group = HL.Strike, hl_mode = "combine", priority = 90 })
       end
     end
-    inline_styling(buf, ns, lnum, raw, spans, escaped)
+    inline_styling(buf, ns, lnum, raw, spans, escaped, code)
     return
   end
   -- Numbered list
   local num_pre = raw:match("^(%s*%d+%.)%s+")
   if num_pre then
     set_mark(buf, ns, lnum, 0, { hl_group = HL.Bullet, end_col = #num_pre, hl_mode = "combine", priority = 100 })
-    inline_styling(buf, ns, lnum, raw, spans, escaped)
+    inline_styling(buf, ns, lnum, raw, spans, escaped, code)
     return
   end
   -- Embedded image placeholder: ![alt](jupynvim-img:N) — fully conceal so
@@ -727,7 +900,7 @@ local function apply_line(buf, ns, lnum, raw, on_display)
   end
 
   -- Plain
-  inline_styling(buf, ns, lnum, raw, spans, escaped)
+  inline_styling(buf, ns, lnum, raw, spans, escaped, code)
 end
 
 -- ---------- tables ----------
@@ -1011,7 +1184,8 @@ end
 
 -- ---------- public API ----------
 
-local MATH_FENCE = "^%s*[`~][`~][`~]+%s*[Mm][Aa][Tt][Hh]%s*$"
+local MATH_FENCE_BT = "^%s*```+%s*[Mm][Aa][Tt][Hh]%s*$"
+local MATH_FENCE_TILDE = "^%s*~~~+%s*[Mm][Aa][Tt][Hh]%s*$"
 
 -- Is `raw` a fence line given the current fence state? Returns
 -- is_fence, fence_char, is_math (the last two only for an opener).
@@ -1022,8 +1196,8 @@ local function fence_line(raw, in_fence, fence_ch)
     if fence_ch == "~" then return raw:match("^%s*~~~+%s*$") ~= nil end
     return raw:match("^%s*```") ~= nil
   end
-  if raw:match("^%s*```") then return true, "`", raw:match(MATH_FENCE) ~= nil end
-  if raw:match(MATH_FENCE) then return true, "~", true end
+  if raw:match("^%s*```") then return true, "`", raw:match(MATH_FENCE_BT) ~= nil end
+  if raw:match(MATH_FENCE_TILDE) then return true, "~", true end
   return false
 end
 
@@ -1141,6 +1315,61 @@ function M.render(buf, ns, start_line, end_line, render_width, ctx)
     return ask(i, i, inner)
   end
 
+  -- Per-row cache of find_math_spans(lines[r]) shared between look-ahead and
+  -- line rendering so find_math_spans runs at most once per line.
+  local span_cache = {}
+  local function row_spans(r)
+    local c = span_cache[r]
+    if not c then
+      local sp, esc, code = M.find_math_spans(lines[r])
+      c = { sp, esc, code }
+      span_cache[r] = c
+    end
+    return c[1], c[2], c[3]
+  end
+
+  local function has_unmatched_brack_close(r)
+    local ln = lines[r]
+    local p = ln:find("\\]", 1, true)
+    if not p then return false end
+    local sp, _, code = row_spans(r)
+    while p do
+      if not overlaps_spans(sp, p, p + 1) and not overlaps_spans(code, p, p + 1) then
+        return true
+      end
+      p = ln:find("\\]", p + 2, true)
+    end
+    return false
+  end
+
+  -- Paragraph look-ahead memo for non-blank `\[ expr` openers, stopping at
+  -- blank lines, tables, fences, and display-block openers so CommonMark
+  -- `\[1]` prose never hijacks a following block and each line scans once.
+  local brack_end, brack_close = 0, 0
+  local function has_brack_close(from)
+    if from >= brack_end then
+      brack_close = 0
+      brack_end = #lines + 1
+      for j = from + 1, #lines do
+        local ln = lines[j]
+        local env = ln:match("^%s*\\begin{([%a*]+)}")
+        if blank(ln) or claimed[j] or fence_line(ln, false)
+           or ln:match("^%s*%$%$") or ln:match("^%s*\\%[")
+           or (ln:match("^%s*\\\\%[") and not ln:match("^%s*\\\\%[[^%[%]\\]*%]"))
+           or (env and DISPLAY_ENVS[env]) then
+          brack_end = j
+          break
+        end
+        if has_unmatched_brack_close(j) then
+          brack_close = j
+          brack_end = j
+          break
+        end
+      end
+    end
+    return brack_close > from
+  end
+
   for i, raw in ipairs(lines) do
     local lnum = start_line + i - 1
     if claimed[i] then
@@ -1228,6 +1457,7 @@ function M.render(buf, ns, start_line, end_line, render_width, ctx)
         end
       else
         local dollar_rest = raw:match("^%s*%$%$(.*)$")
+        local brack_rest = raw:match("^%s*\\\\?%[(.*)$")
         local env = raw:match("^%s*\\begin{([%a*]+)}")
         if dollar_rest and not dollar_rest:find("$$", 1, true) then
           -- $$ opener; content on the same line (`$$ a`) is rendered
@@ -1239,10 +1469,16 @@ function M.render(buf, ns, start_line, end_line, render_width, ctx)
             if blk then blk.tex[1] = dollar_rest end
             act(math_block_line, buf, ns, lnum, raw, dollar_rest)
           end
-        elseif raw:match("^%s*\\\\?%[%s*$") then
+        elseif brack_rest and not brack_rest:find("\\]", 1, true)
+               and (blank(brack_rest) or has_brack_close(i)) then
           math_close = "]"
           if ctx then blk = { first = i, kind = "]", tex = {}, acts = {}, ok = true } end
-          act(set_mark, buf, ns, lnum, 0, { line_hl_group = HL.MathBlock, priority = 110 })
+          if blank(brack_rest) then
+            act(set_mark, buf, ns, lnum, 0, { line_hl_group = HL.MathBlock, priority = 110 })
+          else
+            if blk then blk.tex[1] = brack_rest end
+            act(math_block_line, buf, ns, lnum, raw, brack_rest)
+          end
         elseif env and DISPLAY_ENVS[env]
                and not raw:find("\\end{" .. env .. "}", 1, true) then
           math_close = env
@@ -1258,7 +1494,12 @@ function M.render(buf, ns, start_line, end_line, render_width, ctx)
             local level = is_setext_h1 and 1 or 2
             local hl = HL["H" .. level]
             set_mark(buf, ns, lnum, 0, { line_hl_group = hl, priority = 100 })
-            inline_styling(buf, ns, lnum, raw)
+            local cached = span_cache[i]
+            if cached then
+              inline_styling(buf, ns, lnum, raw, cached[1], cached[2], cached[3])
+            else
+              inline_styling(buf, ns, lnum, raw)
+            end
             -- Conceal the entire underline-marker line — no decoration overlay.
             set_mark(buf, ns, lnum + 1, 0, {
               end_col = #(next_line or ""),
@@ -1267,7 +1508,12 @@ function M.render(buf, ns, start_line, end_line, render_width, ctx)
               priority = 200,
             })
           else
-            apply_line(buf, ns, lnum, raw, on_display)
+            local cached = span_cache[i]
+            if cached then
+              apply_line(buf, ns, lnum, raw, on_display, cached[1], cached[2], cached[3])
+            else
+              apply_line(buf, ns, lnum, raw, on_display)
+            end
             -- ATX heading: NO underline virt_line. The styled heading text speaks for itself.
           end
         end

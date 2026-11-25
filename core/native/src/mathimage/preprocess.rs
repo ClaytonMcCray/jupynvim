@@ -90,6 +90,7 @@ pub fn definitions(src: &str) -> String {
             b'\\' => {
                 let e = sc.cs_end(i, lim);
                 let next = match &s[i + 1..e] {
+                    b"verb" => sc.terminated_verb_end(e, lim),
                     b"newcommand" | b"renewcommand" | b"providecommand" => sc.take_newcommand(e, lim, &mut out),
                     b"DeclareMathOperator" => sc.take_operator(e, lim, &mut out),
                     b"def" | b"gdef" => sc.take_def(e, lim, &mut out),
@@ -105,12 +106,13 @@ pub fn definitions(src: &str) -> String {
 }
 
 /// `tex` with the constructs RaTeX lacks rewritten (see the module tests
-/// for each one): `\label` and `\require` dropped, `\mbox` as `\text`,
-/// `\mspace` as `\mkern`, `\bbox`, `\class`, `\cssId` and `\style` reduced
-/// to their content, `\unicode` as the character, `\DeclareMathOperator`
-/// and `\newcommand` and its kin as `\def`, numbered environments as their
-/// starred forms, `flalign` as `align*`, `multline` as `gather*`,
-/// `eqnarray` as `aligned`, `displaymath` and `subequations` dropped.
+/// for each one): `\label`, `\require`, `\nonumber` and `\notag` dropped,
+/// `\mbox` as `\text`, `\mspace` as `\mkern`, `\bbox`, `\class`, `\cssId`
+/// and `\style` reduced to their content, `\unicode` as the character,
+/// `\DeclareMathOperator` and `\newcommand` and its kin as `\def`,
+/// numbered environments as their starred forms, `flalign` as `align*`,
+/// `multline` as `gather*`, `eqnarray` as `aligned`, `displaymath` and
+/// `subequations` dropped.
 pub fn rewrite(tex: &str) -> String {
     let s = tex.as_bytes();
     let lim = s.len();
@@ -310,6 +312,20 @@ impl Sc<'_> {
         lim
     }
 
+    /// The end of a terminated `\verb` starting after `e` within the
+    /// look-ahead budget, or `None` if unterminated or out of budget.
+    fn terminated_verb_end(&mut self, e: usize, lim: usize) -> Option<usize> {
+        if self.left == 0 {
+            return None;
+        }
+        let cap = lim.min(e.saturating_add(self.left).saturating_add(1));
+        let v = self.verb_end(e, cap);
+        if !self.spend(v - e) {
+            return None;
+        }
+        verb_terminated(self.s, e, v).then_some(v)
+    }
+
     /// After the LF that ends the comment at `i`, or `lim`.
     fn line_end(&self, i: usize, lim: usize) -> usize {
         match self.s[i..lim].iter().position(|&b| b == b'\n') {
@@ -318,21 +334,28 @@ impl Sc<'_> {
         }
     }
 
-    /// The end of the token at `i`: a control sequence (`\verb` with its
-    /// text), a comment through its LF, or one byte.
-    fn tok_end(&self, i: usize, lim: usize) -> usize {
-        match self.s[i] {
+    /// The end of the token at `i` within the look-ahead budget: a control
+    /// sequence (`\verb` with its text), a comment through its LF, or one
+    /// byte. Returns `None` and exhausts the budget if the token would exceed
+    /// what remains.
+    fn tok_end(&mut self, i: usize, lim: usize) -> Option<usize> {
+        if self.left == 0 {
+            return None;
+        }
+        let cap = lim.min(i.saturating_add(self.left).saturating_add(1));
+        let next = match self.s[i] {
             b'\\' => {
-                let e = self.cs_end(i, lim);
+                let e = self.cs_end(i, cap);
                 if &self.s[i..e] == b"\\verb" {
-                    self.verb_end(e, lim)
+                    self.verb_end(e, cap)
                 } else {
                     e
                 }
             }
-            b'%' => self.line_end(i, lim),
+            b'%' => self.line_end(i, cap),
             _ => i + 1,
-        }
+        };
+        self.spend(next - i).then_some(next)
     }
 
     /// `s[i]` is a plain `{`: the index after its matching `}`.
@@ -341,25 +364,35 @@ impl Sc<'_> {
         let mut depth = 0usize;
         let mut j = i;
         while j < lim {
-            let next = match s[j] {
+            if self.left == 0 {
+                return None;
+            }
+            j = match s[j] {
                 b'{' if plain_in(s, j, b'{') => {
                     depth += 1;
+                    if !self.spend(1) {
+                        return None;
+                    }
                     j + 1
                 }
                 b'}' if plain_in(s, j, b'}') => {
                     depth = depth.checked_sub(1)?;
+                    if !self.spend(1) {
+                        return None;
+                    }
                     if depth == 0 {
-                        return self.spend(1).then_some(j + 1);
+                        return Some(j + 1);
                     }
                     j + 1
                 }
-                b'\\' | b'%' => self.tok_end(j, lim),
-                _ => j + 1,
+                b'\\' | b'%' => self.tok_end(j, lim)?,
+                _ => {
+                    if !self.spend(1) {
+                        return None;
+                    }
+                    j + 1
+                }
             };
-            if !self.spend(next - j) {
-                return None;
-            }
-            j = next;
         }
         None
     }
@@ -380,23 +413,33 @@ impl Sc<'_> {
         let mut depth = 0usize;
         let mut j = i + 1;
         while j < lim {
-            let next = match s[j] {
+            if self.left == 0 {
+                return None;
+            }
+            j = match s[j] {
                 b'{' if plain_in(s, j, b'{') => {
                     depth += 1;
+                    if !self.spend(1) {
+                        return None;
+                    }
                     j + 1
                 }
                 b'}' if plain_in(s, j, b'}') => {
                     depth = depth.checked_sub(1)?;
+                    if !self.spend(1) {
+                        return None;
+                    }
                     j + 1
                 }
                 b']' if depth == 0 && plain_in(s, j, b']') => return self.spend(1).then_some(j + 1),
-                b'\\' | b'%' => self.tok_end(j, lim),
-                _ => j + 1,
+                b'\\' | b'%' => self.tok_end(j, lim)?,
+                _ => {
+                    if !self.spend(1) {
+                        return None;
+                    }
+                    j + 1
+                }
             };
-            if !self.spend(next - j) {
-                return None;
-            }
-            j = next;
         }
         None
     }
@@ -477,17 +520,16 @@ impl Sc<'_> {
     /// to it, never a plain `}`.
     fn param_brace(&mut self, mut j: usize, lim: usize) -> Option<usize> {
         while j < lim {
+            if self.left == 0 {
+                return None;
+            }
             if self.plain(j, lim, b'{') {
                 return Some(j);
             }
             if self.plain(j, lim, b'}') {
                 return None;
             }
-            let next = self.tok_end(j, lim);
-            if !self.spend(next - j) {
-                return None;
-            }
-            j = next;
+            j = self.tok_end(j, lim)?;
         }
         None
     }
@@ -497,18 +539,21 @@ impl Sc<'_> {
     fn find_end(&mut self, mut j: usize, lim: usize, name: &[u8]) -> Option<(usize, usize)> {
         let s = self.s;
         while j < lim {
-            if s[j] == b'\\' && &s[j..self.cs_end(j, lim)] == b"\\end" {
-                let e = self.cs_end(j, lim);
-                let k = self.skip_blanks(e, lim);
+            if self.left == 0 {
+                return None;
+            }
+            let next = self.tok_end(j, lim)?;
+            if s[j] == b'\\' && &s[j..next] == b"\\end" {
+                let bcap = lim.min(next.saturating_add(self.left).saturating_add(1));
+                let k = self.skip_blanks(next, bcap);
+                if !self.spend(k - next) {
+                    return None;
+                }
                 if let Some(g) = self.group_at(k, lim) {
                     if &s[k + 1..g - 1] == name {
                         return Some((j, g));
                     }
                 }
-            }
-            let next = self.tok_end(j, lim);
-            if !self.spend(next - j) {
-                return None;
             }
             j = next;
         }
@@ -526,13 +571,22 @@ impl Sc<'_> {
         let (mut start, mut amps, mut amp) = (a, 0u32, None);
         let mut j = a;
         while j < b {
-            let next = match s[j] {
+            if self.left == 0 {
+                return None;
+            }
+            j = match s[j] {
                 b'{' if plain_in(s, j, b'{') => {
                     depth += 1;
+                    if !self.spend(1) {
+                        return None;
+                    }
                     j + 1
                 }
                 b'}' if plain_in(s, j, b'}') => {
                     depth = depth.saturating_sub(1);
+                    if !self.spend(1) {
+                        return None;
+                    }
                     j + 1
                 }
                 b'&' if depth == 0 && envs == 0 && plain_in(s, j, b'&') => {
@@ -540,10 +594,13 @@ impl Sc<'_> {
                     if amps == 2 {
                         amp = Some(j);
                     }
+                    if !self.spend(1) {
+                        return None;
+                    }
                     j + 1
                 }
                 b'\\' => {
-                    let e = self.tok_end(j, b);
+                    let e = self.tok_end(j, b)?;
                     match &s[j..e] {
                         b"\\\\" if depth == 0 && envs == 0 => {
                             let mut sep = e;
@@ -567,13 +624,14 @@ impl Sc<'_> {
                         _ => e,
                     }
                 }
-                b'%' => self.line_end(j, b),
-                _ => j + 1,
+                b'%' => self.tok_end(j, b)?,
+                _ => {
+                    if !self.spend(1) {
+                        return None;
+                    }
+                    j + 1
+                }
             };
-            if !self.spend(next - j) {
-                return None;
-            }
-            j = next;
         }
         rows.push(Row { start, end: b, sep_end: b, amp });
         Some(rows)
@@ -630,6 +688,10 @@ impl Sc<'_> {
                 out.gap(s, g, lim);
                 Some(g)
             }
+            b"nonumber" | b"notag" => {
+                out.gap(s, e, lim);
+                Some(e)
+            }
             b"mbox" => {
                 out.word(b"\\text");
                 Some(e)
@@ -671,7 +733,9 @@ impl Sc<'_> {
                 out.word(b"\\def");
                 out.copy(&s[f.name.0..f.name.1]);
                 out.copy(if star { b"{\\operatorname*{" } else { b"{\\operatorname{" });
-                out.copy(&s[f.body.0..f.body.1]);
+                let mut body = Out::new();
+                self.rewrite_range(f.body.0, f.body.1, false, nest + 1, &mut body);
+                out.copy(&body.buf);
                 out.copy(b"}}");
                 Some(f.end)
             }
@@ -775,16 +839,21 @@ impl Sc<'_> {
         Some(f.end)
     }
 
-    /// `\DeclareMathOperator` in the prelude: `\def NAME{\operatorname{B}}`.
+    /// `\DeclareMathOperator` in the prelude: `\def NAME{\operatorname{B'}}`
+    /// with B' the body rewritten without the definition rows.
     fn take_operator(&mut self, e: usize, lim: usize, out: &mut Vec<u8>) -> Option<usize> {
-        let s = self.s;
         let (f, star) = self.operator_form(e, lim)?;
-        let (name, body) = (&s[f.name.0..f.name.1], &s[f.body.0..f.body.1]);
-        if !SKIPPED_NAMES.contains(&name) && balanced(body) {
+        let name = &self.s[f.name.0..f.name.1];
+        if SKIPPED_NAMES.contains(&name) {
+            return Some(f.end);
+        }
+        let mut body = Out::new();
+        self.rewrite_range(f.body.0, f.body.1, false, 1, &mut body);
+        if balanced(&body.buf) {
             out.extend_from_slice(b"\\def");
             out.extend_from_slice(name);
             out.extend_from_slice(if star { b"{\\operatorname*{" } else { b"{\\operatorname{" });
-            out.extend_from_slice(body);
+            out.extend_from_slice(&body.buf);
             out.extend_from_slice(b"}}\n");
         }
         Some(f.end)
@@ -860,6 +929,14 @@ fn write_params(out: &mut Vec<u8>, n: u8) {
     }
 }
 
+/// True when `v` (from [`Sc::verb_end`]) ends at the matching closing
+/// delimiter of `\verb` starting after `e`.
+fn verb_terminated(s: &[u8], e: usize, v: usize) -> bool {
+    let open = if s.get(e) == Some(&b'*') { e + 1 } else { e };
+    let dl = s.get(open).map_or(0, |&c| char_len(c));
+    dl > 0 && v >= open + 2 * dl && s[v - dl..v] == s[open..open + dl]
+}
+
 /// `b` is a balanced body under RaTeX's lexer: every `{` closed, never a
 /// `}` too many, no comment or `\verb` that would run past its end, no
 /// trailing lone backslash, and no combining mark first (it would join the
@@ -894,11 +971,7 @@ fn balanced(b: &[u8]) -> bool {
                 }
                 if &b[j..e] == b"\\verb" {
                     let v = sc.verb_end(e, lim);
-                    // Terminated: the text ends with its delimiter and is
-                    // longer than `\verb`, the star and the opening one.
-                    let open = if b.get(e) == Some(&b'*') { e + 1 } else { e };
-                    let dl = b.get(open).map_or(0, |&c| char_len(c));
-                    if dl == 0 || v < open + 2 * dl || b[v - dl..v] != b[open..open + dl] {
+                    if !verb_terminated(b, e, v) {
                         return false;
                     }
                     v
@@ -1296,5 +1369,90 @@ mod tests {
             assert!(el < Duration::from_millis(500), "{:?}...: {el:?}", &c[..40.min(c.len())]);
             assert!(r.len() <= c.len() * 2 + 64 && d.len() <= c.len() * 2 + 64);
         }
+    }
+
+    #[test]
+    fn definitions_skip_verb() {
+        for (src, want) in [
+            (r"\verb|\def\a{b}|", ""),
+            (r"\verb*|\newcommand{\a}{b}|", ""),
+            (r"\verb|\DeclareMathOperator{\x}{y}| \def\c{d}", "\\def\\c{d}\n"),
+            (r"\verb*|\let\a\b| \def\c{d}", "\\def\\c{d}\n"),
+            // Unterminated `\verb` does not swallow definitions later in the prelude.
+            (r"\verb|\def\a{b}", "\\def\\a{b}\n"),
+            (r"\verb*|\def\a{b}", "\\def\\a{b}\n"),
+            (r"\verb", ""),
+            (r"\verb*", ""),
+        ] {
+            assert_eq!(definitions(src), want, "definitions({src:?})");
+        }
+    }
+
+    #[test]
+    fn declare_math_operator_rewrites_body() {
+        rw(&[
+            (r"\DeclareMathOperator{\foo}{\mbox{a}\label{x}}", r"\def\foo{\operatorname{\text{a}}}"),
+            (r"\DeclareMathOperator*{\foo}{\mbox{a}\label{x}}", r"\def\foo{\operatorname*{\text{a}}}"),
+            (r"\DeclareMathOperator{\foo}{\newcommand{\bar}{x}}", r"\def\foo{\operatorname{\newcommand{\bar}{x}}}"),
+        ]);
+        assert_eq!(
+            definitions(r"\DeclareMathOperator{\foo}{\mbox{a}\label{x}}"),
+            "\\def\\foo{\\operatorname{\\text{a}}}\n"
+        );
+        assert_eq!(
+            definitions(r"\DeclareMathOperator*{\foo}{\mbox{a}\label{x}}"),
+            "\\def\\foo{\\operatorname*{\\text{a}}}\n"
+        );
+        // Reject when the rewritten body is unbalanced or begins with a combining mark.
+        assert_eq!(definitions("\\DeclareMathOperator{\\foo}{\\label{x}\u{301}a}"), "");
+        assert_eq!(definitions(r"\DeclareMathOperator{\foo}{\label{x}\verb|a}"), "");
+    }
+
+    #[test]
+    fn nonumber_and_notag_are_dropped() {
+        rw(&[
+            (r"\alpha\nonumber b", r"\alpha b"),
+            (r"\alpha\notag b", r"\alpha b"),
+            (r"\alpha\nonumber\label{x}b", r"\alpha b"),
+            (r"\alpha\notag\label{x}b", r"\alpha b"),
+            (r"\nonumberx \notagx", r"\nonumberx \notagx"),
+            (
+                r"\begin{eqnarray} a &=& b \nonumber \\ c &=& d \notag \end{eqnarray}",
+                r"\begin{aligned} a &= b  \\ c &= d  \end{aligned}",
+            ),
+        ]);
+        assert_eq!(prepare("", r"\nonumber"), Err(MathErr::Empty));
+        assert_eq!(prepare("", r"\notag"), Err(MathErr::Empty));
+    }
+
+    #[test]
+    fn hostile_lookaheads_respect_budget() {
+        let cases = [
+            r"\label{\verb|".repeat(5_000),
+            format!("{}\\verb|{}", r"\label{".repeat(5_000), "a".repeat(32_000)),
+            format!("{}%{}", r"\label{".repeat(5_000), "a".repeat(32_000)),
+            r"\begin{eqnarray}\verb|".repeat(4_000),
+            format!("{}\\verb|{}", r"\begin{eqnarray}".repeat(4_000), "a".repeat(32_000)),
+            format!("{}\\end{}{{x}}", r"\begin{eqnarray}".repeat(2_000), " ".repeat(32_000)),
+            (0x4e00u32..0x5600u32)
+                .filter_map(char::from_u32)
+                .map(|ch| format!("\\verb{ch}"))
+                .collect::<String>(),
+        ];
+        for c in &cases {
+            let t = Instant::now();
+            let d = definitions(c);
+            let r = rewrite(c);
+            let el = t.elapsed();
+            assert!(el < Duration::from_millis(100), "{:?}...: {el:?}", &c[..40.min(c.len())]);
+            assert!(r.len() <= c.len() * 2 + 64 && d.len() <= c.len() * 2 + 64);
+        }
+        // Non-hostile eqnarrays with optional spacing still rewrite completely.
+        let good = format!(
+            "\\begin{{eqnarray}}{}a&=&b\\end{{eqnarray}}",
+            "x&=&y\\\\[2pt]".repeat(400)
+        );
+        let rewritten = rewrite(&good);
+        assert!(rewritten.starts_with(r"\begin{aligned}") && rewritten.ends_with(r"\end{aligned}"));
     }
 }

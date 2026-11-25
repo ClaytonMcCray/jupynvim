@@ -619,6 +619,7 @@ function Commands.install(M, Image)
       local cl = nb.session_id and M._live_client(nb)
       if cl then cl:call("close", { session_id = nb.session_id }, function() end) end
       Notebook.remove(buf)
+      pcall(function() require("jupynvim.notebook.mathimage").forget_buffer(buf) end)
       pcall(Image.clear_all)
       if vim.api.nvim_buf_is_valid(buf) then
         vim.api.nvim_buf_delete(buf, { force = true })
@@ -627,6 +628,7 @@ function Commands.install(M, Image)
         end
       end
     end
+    pcall(function() require("jupynvim.notebook.mathimage").reset() end)
     vim.notify("jupynvim: reset complete", vim.log.levels.INFO)
   end, {})
 

@@ -286,6 +286,15 @@ pub fn draw(dl: &DisplayList, cv: &Canvas, cancel: &AtomicBool) -> Result<Vec<u8
                     draw_line(&mut pm, cv, &mut ink, (*x, *y, *width, *thickness), *dashed, color)?;
                 }
                 DisplayItem::Rect { x, y, width, height, color } => {
+                    if !(x.is_finite()
+                        && y.is_finite()
+                        && width.is_finite()
+                        && height.is_finite()
+                        && *width > 0.0
+                        && *height > 0.0)
+                    {
+                        continue;
+                    }
                     let pp = cv.ppem;
                     let x0 = (cv.ox + x * pp).round();
                     let x1 = (cv.ox + (x + width) * pp).round().max(x0 + 1.0);
@@ -347,7 +356,8 @@ fn draw_glyph(
     Ok(())
 }
 
-/// A rule snapped to whole pixels: at least one pixel thick and one wide.
+/// A rule of positive width and thickness snapped to whole pixels: at least
+/// one pixel thick and one wide.
 fn draw_line(
     pm: &mut PixmapMut<'_>,
     cv: &Canvas,
@@ -356,6 +366,10 @@ fn draw_line(
     dashed: bool,
     color: &Color,
 ) -> Result<(), MathErr> {
+    if !(x.is_finite() && y.is_finite() && width.is_finite() && thickness.is_finite() && width > 0.0 && thickness > 0.0)
+    {
+        return Ok(());
+    }
     let pp = cv.ppem;
     let t = (thickness * pp).round().max(1.0);
     let top = (cv.oy + y * pp - t / 2.0).round();
@@ -367,6 +381,9 @@ fn draw_line(
     let p = paint(color, false);
     if !dashed {
         return fill_px(pm, x0, top, x1, top + t, &p, ink);
+    }
+    if clip(x0, top, x1, top + t, pm.width(), pm.height()).is_none() {
+        return Ok(());
     }
     let dash = (4.0 * t).max(2.0);
     let period = 2.0 * dash;
@@ -785,5 +802,104 @@ mod tests {
         let mut b = [0, 0, 0, 0, 10, 20, 30, 0, 64, 32, 0, 128, 1, 2, 3, 255, 255, 255, 255, 1];
         unpremultiply(&mut b);
         assert_eq!(b, [0, 0, 0, 0, 0, 0, 0, 0, 128, 64, 0, 128, 1, 2, 3, 255, 255, 255, 255, 1]);
+    }
+
+    #[test]
+    fn zero_extent_rules_and_struts_draw_no_pixels() {
+        for tex in [r"\rule{0pt}{1em}", r"\rule{1em}{0pt}", r"\rule{0pt}{0pt}"] {
+            let (_, rgba) = typeset_rgba(tex, 14, 30);
+            assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0), "{tex} drew ink");
+        }
+        assert_eq!(engine::layout(r"\hspace*{1em}", FG).unwrap_err(), MathErr::Empty);
+        // `\vdots` (and `⋮`) expands to `{\varvdots\rule{0pt}{15pt}}`; the zero-width
+        // strut must draw zero pixels alongside the three dots.
+        for tex in [r"\vdots", "⋮"] {
+            let dl = engine::layout(tex, FG).unwrap();
+            assert!(
+                dl.items.iter().any(|it| matches!(it, DisplayItem::Line { width, .. } if *width == 0.0)),
+                "{tex} should contain a zero-width strut rule"
+            );
+            let cv = plan(&dl, 14, 30, 1.0, 100, 20).unwrap();
+            let rgba = draw(&dl, &cv, &AtomicBool::new(false)).unwrap();
+            let without_zero_rules = DisplayList {
+                items: dl
+                    .items
+                    .iter()
+                    .filter(|it| {
+                        !matches!(
+                            it,
+                            DisplayItem::Line { width, thickness, .. } if *width <= 0.0 || *thickness <= 0.0
+                        )
+                    })
+                    .cloned()
+                    .collect(),
+                ..dl
+            };
+            let want = draw(&without_zero_rules, &cv, &AtomicBool::new(false)).unwrap();
+            assert_eq!(rgba, want, "{tex} zero-width strut drew pixels");
+            assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "{tex} drew dots");
+        }
+    }
+
+    #[test]
+    fn zero_negative_and_nan_lines_and_rects_draw_no_pixels() {
+        let nan = f64::NAN;
+        let inf = f64::INFINITY;
+        let mut items = Vec::new();
+        for dashed in [false, true] {
+            for (x, y, width, thickness) in [
+                (0.5, 0.5, 0.0, 0.1),
+                (0.5, 0.5, 1.0, 0.0),
+                (0.5, 0.5, -0.0, 0.1),
+                (0.5, 0.5, -1.0, 0.1),
+                (0.5, 0.5, 1.0, -0.1),
+                (0.5, 0.5, nan, 0.1),
+                (0.5, 0.5, 1.0, nan),
+                (nan, 0.5, 1.0, 0.1),
+                (0.5, nan, 1.0, 0.1),
+                (0.5, 0.5, inf, 0.1),
+                (0.5, 0.5, 1.0, inf),
+            ] {
+                items.push(DisplayItem::Line { x, y, width, thickness, color: Color::WHITE, dashed });
+            }
+        }
+        for (x, y, width, height) in [
+            (0.5, 0.5, 0.0, 1.0),
+            (0.5, 0.5, 1.0, 0.0),
+            (0.5, 0.5, -0.0, 1.0),
+            (0.5, 0.5, -1.0, 1.0),
+            (0.5, 0.5, 1.0, -1.0),
+            (0.5, 0.5, nan, 1.0),
+            (0.5, 0.5, 1.0, nan),
+            (nan, 0.5, 1.0, 1.0),
+            (0.5, nan, 1.0, 1.0),
+            (0.5, 0.5, inf, 1.0),
+            (0.5, 0.5, 1.0, inf),
+        ] {
+            items.push(DisplayItem::Rect { x, y, width, height, color: Color::WHITE });
+        }
+        let dl = DisplayList { items, width: 1.0, height: 1.0, depth: 0.0 };
+        let cv = canvas(40, 40);
+        let rgba = draw(&dl, &cv, &AtomicBool::new(false)).unwrap();
+        assert!(rgba.as_chunks::<4>().0.iter().all(|&p| p == [0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn off_canvas_dashed_lines_skip_in_constant_time() {
+        let mut cv = canvas(2000, 40);
+        // `oy = -0.8`, `y = 0.0`, `thickness = 0.01` gives `t = 1.0`, `top = -1.0`, `top + t = 0.0`.
+        cv.oy = -0.8;
+        let mut items = Vec::with_capacity(4000);
+        for _ in 0..1000 {
+            items.push(DisplayItem::Line { x: 0.0, y: -10.0, width: 1000.0, thickness: 0.05, color: Color::WHITE, dashed: true });
+            items.push(DisplayItem::Line { x: 0.0, y: 10.0, width: 1000.0, thickness: 0.05, color: Color::WHITE, dashed: true });
+            items.push(DisplayItem::Line { x: 0.0, y: 0.0, width: 1000.0, thickness: 0.01, color: Color::WHITE, dashed: true });
+            items.push(DisplayItem::Line { x: 500.0, y: 1.0, width: 1000.0, thickness: 0.05, color: Color::WHITE, dashed: true });
+        }
+        let dl = DisplayList { items, width: 1.0, height: 1.0, depth: 0.0 };
+        let start = std::time::Instant::now();
+        let rgba = draw(&dl, &cv, &AtomicBool::new(false)).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+        assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
     }
 }

@@ -58,11 +58,13 @@ local LANE = { visible = 0, normal = 1, background = 2 }
 -- the buffer's last render, never closer than GAP_MIN nor further than GAP_MAX
 local GAP_MIN, GAP_MAX, GAP_X = 30, 1000, 3
 
--- The byte bounds (the spec lowers them to test them).
+-- The byte and count bounds (the spec lowers them to test them).
 M._limits = {
   image_b64 = 4 * math.ceil(1048576 / 3),  -- one image: the base64 of 1 MiB of PNG
   cache_bytes = 64 * 1048576,              -- base64 of every cached result together
   render_bytes = 2 * 1048576,              -- base64 transmitted by one render
+  buffer_slots = 1536,                     -- display-math blocks with slots in one buffer
+  cache_records = 2048,                    -- hard cap on cached formula records
 }
 
 -- Every answer counts once: in done, fails or cancels (a CANCELLED answer
@@ -111,7 +113,8 @@ local ALIGNS = { left = true, center = true }
 --     def_idx = {}, prefix = {}, cut = <index of the first defining cell
 --     left out of the prelude> | nil, cells = { [cell_key] = <slot count> },
 --     span = { [slot_key] = { first, last } },
---     t_begin = <ms at its latest begin>, dur = <ms that render took>,
+--     t_begin = <ms at its latest begin>, t_end = <ms at its latest finish>,
+--     dur = <ms that render took>,
 --     ask = <token of a render this module asked for and is waiting on> }
 local S = {
   cfg = { renderer = "auto", scale = 1.0, align = "left", cell_px = nil },
@@ -122,7 +125,7 @@ local S = {
   cache = {},
   n = 0,                           -- number of F records
   bytes = 0,                       -- base64 bytes of every R in the cache
-  dry = nil,                       -- { n, bytes, tick } of an eviction scan that left it over
+  dry = nil,                       -- { n, bytes, bytes_tick, records_tick } of dry eviction scans
   -- job id -> { F, avail, mark = F.fit[avail], cw, ch, tex, t0, lane, overdue, ran }.
   -- lane: the pool's lane (LANE). An overdue job was cancelled after JOB_MS
   -- and gave its slot back; it stays here, and its mark stays pending,
@@ -164,11 +167,12 @@ local function gap(B)
 end
 
 -- A render of B that this module wants (a job done, transmits held back, a
--- job slot free again): at most one per gap(B), counted from the start of
--- B's latest render, whoever caused that one. Every request made while one
--- waits rides on it. It waits until the next begin of B, which answers it
--- (so a render the user causes in between makes it unneeded, and is never
--- held back itself); a buffer forgotten meanwhile is not rendered.
+-- job slot free again): at most one per gap(B) from the start of B's latest
+-- render, and after it finished, at least min(GAP_MAX, dur) after its end so
+-- a render longer than GAP_MAX still yields the main loop. Every request made
+-- while one waits rides on it. It waits until the next begin of B, which
+-- answers it (so a render the user causes in between makes it unneeded, and
+-- is never held back itself); a buffer forgotten meanwhile is not rendered.
 local function ask(B)
   if not B or B.ask then return end
   local token = {}
@@ -176,7 +180,15 @@ local function ask(B)
   local function go()
     if B.ask == token and S.bufs[B.buf] == B then refresh(B.nb) end
   end
-  local wait = B.t_begin and (B.t_begin + gap(B) - M._now()) or 0
+  local wait = 0
+  if B.t_begin then
+    local due = B.t_begin + gap(B)
+    if B.t_end then
+      local dur = math.max(0, tonumber(B.dur) or 0)
+      due = math.max(due, B.t_end + math.min(GAP_MAX, dur))
+    end
+    wait = due - M._now()
+  end
   if wait >= 1 then
     M._defer(go, math.min(GAP_MAX, math.ceil(wait)))
   else
@@ -336,12 +348,34 @@ end
 -- the four numbers of a MATH_CELL answer (library text, so patterns are fine)
 local function parse_cell(out)
   if type(out) ~= "string" or out:sub(1, 6) ~= "JNC 1\n" then return nil end
+  out = out:sub(1, 256)
   local t = {}
   for _, k in ipairs({ "cols", "rows", "xpixel", "ypixel" }) do
     t[k] = tonumber(out:match("\n" .. k .. " (%d+)\n"))
     if not t[k] then return nil end
   end
   return t
+end
+
+-- Queries an already-loaded native module for the terminal's cell size in
+-- pixels; returns { w, h, source = "terminal" } or nil. Never opens the
+-- library or mutates module state.
+function M._measure_cell(N)
+  if type(N) ~= "table" then return nil end
+  local st = N.status and N.status()
+  if type(st) ~= "table" or st.state ~= "ok" or not (N.KIND and N.KIND.MATH_CELL) then
+    return nil
+  end
+  local okc, ok, out = pcall(function() return N.call(N.KIND.MATH_CELL, "") end)
+  local t = okc and ok and parse_cell(out)
+  if not (t and t.cols > 0 and t.rows > 0 and t.xpixel > 0 and t.ypixel > 0) then
+    return nil
+  end
+  return {
+    w = clamp(math.floor(t.xpixel / t.cols + 0.5), 4, 256),
+    h = clamp(math.floor(t.ypixel / t.rows + 0.5), 4, 512),
+    source = "terminal",
+  }
 end
 
 -- Asks the terminal for its cell size again (VimResized, UIEnter,
@@ -355,18 +389,12 @@ function M.refresh_cell_px()
   if cp then
     w, h, source = cp.w, cp.h, "config"
   else
-    local N = native()
-    local st = N.status and N.status()
-    if type(st) == "table" and st.state == "ok" and N.KIND and N.KIND.MATH_CELL then
-      local okc, ok, out = pcall(function() return N.call(N.KIND.MATH_CELL, "") end)
-      local t = okc and ok and parse_cell(out)
-      if t and t.cols > 0 and t.rows > 0 and t.xpixel > 0 and t.ypixel > 0 then
-        w = clamp(math.floor(t.xpixel / t.cols + 0.5), 4, 256)
-        h = clamp(math.floor(t.ypixel / t.rows + 0.5), 4, 512)
-        source = "terminal"
-      end
+    local c = M._measure_cell(native())
+    if c then
+      w, h, source = c.w, c.h, c.source
+    else
+      w, h, source = M._nominal.w, M._nominal.h, "nominal"
     end
-    if not w then w, h, source = M._nominal.w, M._nominal.h, "nominal" end
   end
   local old = S.cell
   S.cell = { w = w, h = h, source = source }
@@ -476,14 +504,16 @@ local function switch_variant(vkey, except)
   refresh_set(wake, except)
 end
 
--- Needles for "this cell may define macros", plain finds.
-local DEF = { "\\newcommand", "\\renewcommand", "\\providecommand", "\\DeclareMathOperator",
-              "\\def\\", "\\gdef\\", "\\let\\" }
+-- Needles for "this cell may define macros": plain finds for the long names,
+-- and optional whitespace before the target control sequence for \def, \gdef
+-- and \let (matching the library's definition scanner).
+local DEF = { "\\newcommand", "\\renewcommand", "\\providecommand", "\\DeclareMathOperator" }
 local function may_define(src)
+  if not src:find("\\", 1, true) then return false end
   for _, needle in ipairs(DEF) do
     if src:find(needle, 1, true) then return true end
   end
-  return false
+  return src:find("\\g?def[ \t\r\n]*\\") ~= nil or src:find("\\let[ \t\r\n]*\\") ~= nil
 end
 
 -- A cell's key, for its slots and its memo: unique in one render, since two
@@ -643,14 +673,23 @@ end
 -- scan that leaves the cache over a bound is remembered, and the next one
 -- waits until the cache changes size (strict: or a render has happened,
 -- after which other results may be out of use).
-local function evict(need, strict)
+local function evict(need, strict, need_n)
   need = need or 0
+  need_n = need_n or 0
   local L = M._limits
-  if S.n <= CACHE_MAX and S.bytes + need <= L.cache_bytes then return end
+  local max_n = math.min(CACHE_MAX, L.cache_records)
+  local over_b = S.bytes + need > L.cache_bytes
+  local over_n = S.n + need_n > max_n
+  if not over_b and not over_n then return end
   local d = S.dry
-  if d and d.n == S.n and d.bytes == S.bytes and (not strict or d.tick == S.tick) then return end
+  local same_size = d ~= nil and d.n == S.n and d.bytes == S.bytes
+  local dry_b = same_size and d.bytes_tick ~= nil and (not strict or d.bytes_tick == S.tick)
+  local dry_n = same_size and d.records_tick ~= nil and (not strict or d.records_tick == S.tick)
+  local want_b = over_b and not dry_b
+  local want_n = over_n and not dry_n
+  if not want_b and not want_n then return end
   M.stats.evict_scans = M.stats.evict_scans + 1
-  if S.bytes + need > L.cache_bytes then
+  if want_b then
     local b_to = math.floor(L.cache_bytes * 3 / 4) - need
     local list = {}
     for _, P in pairs(S.cache) do
@@ -672,7 +711,7 @@ local function evict(need, strict)
       end
     end
   end
-  if S.n > CACHE_MAX then
+  if want_n and S.n + need_n > max_n then
     local list = {}
     for _, P in pairs(S.cache) do
       for _, F in pairs(P) do
@@ -680,14 +719,19 @@ local function evict(need, strict)
       end
     end
     table.sort(list, function(a, b) return (a.used or 0) < (b.used or 0) end)
-    local n_to = math.floor(CACHE_MAX * 3 / 4)
+    local n_to = math.floor(max_n * 3 / 4) - need_n
     for _, F in ipairs(list) do
       if S.n <= n_to then break end
       drop_record(F)
     end
   end
-  if S.n > CACHE_MAX or S.bytes + need > L.cache_bytes then
-    S.dry = { n = S.n, bytes = S.bytes, tick = S.tick }
+  local still_b = S.bytes + need > L.cache_bytes
+  local still_n = S.n + need_n > max_n
+  local unchanged = same_size and d.n == S.n and d.bytes == S.bytes
+  local bt = (want_b and still_b) and S.tick or (unchanged and d.bytes_tick or nil)
+  local rt = (want_n and still_n) and S.tick or (unchanged and d.records_tick or nil)
+  if bt or rt then
+    S.dry = { n = S.n, bytes = S.bytes, bytes_tick = bt, records_tick = rt }
   else
     S.dry = nil
   end
@@ -695,13 +739,21 @@ end
 
 -- ── jobs ────────────────────────────────────────────────────────────────
 
--- at most FIT_MAX widths, the oldest dropped first, never a pending one
-local function trim_fit(F)
+local function push_fit(F, avail)
+  for i = #F.fit_order, 1, -1 do
+    if F.fit_order[i] == avail then table.remove(F.fit_order, i) end
+  end
+  F.fit_order[#F.fit_order + 1] = avail
+end
+
+-- at most FIT_MAX widths, the oldest dropped first, never `keep`, a pending
+-- one, or one some notebook's latest render uses
+local function trim_fit(F, keep)
   local i = 1
   while #F.fit_order > FIT_MAX and i <= #F.fit_order do
     local a = F.fit_order[i]
     local f = F.fit[a]
-    if f and f.pending then
+    if a == keep or (f and (f.pending or (f.users and used_now(f.users)))) then
       i = i + 1
     else
       F.fit[a] = nil
@@ -719,13 +771,15 @@ local function store(F, avail, R)
   local need = #R.b64
   if S.bytes + need > L.cache_bytes then evict(need, true) end
   if S.bytes + need > L.cache_bytes then
-    F.fit[avail] = { err = "math: size: image budget", budget = true }
-    trim_fit(F)
+    F.fit[avail] = { err = "math: size: image budget", budget = true, users = R.users }
+    push_fit(F, avail)
+    trim_fit(F, avail)
     return false
   end
   if R.shrunk then
     F.fit[avail] = R
-    trim_fit(F)
+    push_fit(F, avail)
+    trim_fit(F, avail)
   else
     -- its natural size: valid for every width it fits in
     F.nat = R
@@ -839,7 +893,9 @@ local function done(id, ok, out, status)
         log.debug(("math image: math: size: image budget, %d bytes (%s)"):format(#R.b64, j.tex))
       end
     elseif class == "size" then
-      F.fit[j.avail] = { err = "math: size: " .. why }   -- another width may work
+      F.fit[j.avail] = { err = "math: size: " .. why, users = j.mark.users or {} }
+      push_fit(F, j.avail)
+      trim_fit(F, j.avail)
       M.stats.fails = M.stats.fails + 1
       log.debug(("math image: math: size: %s (%s)"):format(why, j.tex))
     else
@@ -854,7 +910,9 @@ local function done(id, ok, out, status)
       F.stalled[j.avail] = (F.stalled[j.avail] or 0) + 1
     end
     if gave_up(F, j.avail) then
-      F.fit[j.avail] = { err = TIMED_OUT }   -- final for this variant (see gave_up)
+      F.fit[j.avail] = { err = TIMED_OUT, users = j.mark.users or {} }
+      push_fit(F, j.avail)
+      trim_fit(F, j.avail)
       M.stats.gave_up = M.stats.gave_up + 1
       M.stats.fails = M.stats.fails + 1
       log.debug(("math image: %s, cancelled %d times past %d ms (%s)"):format(
@@ -867,7 +925,9 @@ local function done(id, ok, out, status)
     local msg = tostring(out)
     -- the class, from the library's message (not notebook text)
     if msg:match("^math: (%a+):") == "size" then
-      F.fit[j.avail] = { err = msg }      -- another width may work
+      F.fit[j.avail] = { err = msg, users = j.mark.users or {} }
+      push_fit(F, j.avail)
+      trim_fit(F, j.avail)
     else
       F.err = msg                         -- final for this variant and prelude
       drop_fit(F, j.avail)
@@ -914,11 +974,13 @@ local function submit(F, tex, prelude, avail, rctx, spec)
   end
   local mark = { pending = id, users = { [rctx.buf] = S.tick } }
   F.fit[avail] = mark
-  F.fit_order[#F.fit_order + 1] = avail
-  trim_fit(F)
+  push_fit(F, avail)
+  trim_fit(F, avail)
   account(F)
+  local now = M._now()
   S.jobs[id] = { F = F, avail = avail, mark = mark, cw = cw, ch = ch, tex = Image.log_text(tex),
-                 t0 = M._now(), lane = LANE[prio], overdue = false, ran = false }
+                 t0 = now, t_batch = rctx.B.t_begin or now, lane = LANE[prio],
+                 overdue = false, ran = false }
   S.inflight = S.inflight + 1
   M.stats.submits = M.stats.submits + 1
 end
@@ -932,19 +994,23 @@ local function workers(N)
   return w
 end
 
--- job id -> how many unanswered jobs the library runs before it: those
--- of a lane taken first, and those of its own lane with a lower id (its
--- workers take each lane in submit order). An overdue job whose answer has
--- not come counts too: it may still hold a worker.
+-- job id -> how many unanswered jobs the library runs before it: already
+-- overdue jobs that may still hold a worker come first, then earlier render
+-- batches, then within a batch the higher-priority lane and lower submit id.
 local function ahead_counts()
   local list = {}
-  for id, j in pairs(S.jobs) do list[#list + 1] = { id, j.lane or LANE.normal } end
+  for id, j in pairs(S.jobs) do
+    list[#list + 1] = { id = id, overdue = j.overdue == true,
+                        t_batch = j.t_batch or j.t0 or 0, lane = j.lane or LANE.normal }
+  end
   table.sort(list, function(a, b)
-    if a[2] ~= b[2] then return a[2] < b[2] end
-    return a[1] < b[1]
+    if a.overdue ~= b.overdue then return a.overdue end
+    if a.t_batch ~= b.t_batch then return a.t_batch < b.t_batch end
+    if a.lane ~= b.lane then return a.lane < b.lane end
+    return a.id < b.id
   end)
   local ahead = {}
-  for i, e in ipairs(list) do ahead[e[1]] = i - 1 end
+  for i, e in ipairs(list) do ahead[e.id] = i - 1 end
   return ahead
 end
 
@@ -1000,13 +1066,19 @@ end
 -- rendering (pending, failed, too wide, held back to a later render, or in
 -- a cell whose macros were cut short).
 local function math_block(cctx, tex, spec)
-  cctx.n = cctx.n + 1                                  -- the block's ordinal: its slot
   local rctx = cctx.rctx
   local B = rctx.B
-  local key = slot_key(rctx.buf, cctx.cell_id, cctx.n)
+  local next_n = cctx.n + 1                            -- the block's ordinal: its slot
+  local key = slot_key(rctx.buf, cctx.cell_id, next_n)
   M.stats.blocks = M.stats.blocks + 1
   -- one block per slot in a render: a second one is text and touches nothing
-  if rctx.used[key] then return nil end
+  if rctx.used[key] then
+    cctx.n = next_n
+    return nil
+  end
+  if rctx.slots >= M._limits.buffer_slots then return nil end
+  cctx.n = next_n
+  rctx.slots = rctx.slots + 1
   rctx.used[key] = true
   if type(tex) ~= "string" or type(spec) ~= "table" then free_slot(B, key); return nil end
   local first = tonumber(spec.first) or 0
@@ -1025,9 +1097,15 @@ local function math_block(cctx, tex, spec)
   end
 
   local P = S.cache[prelude]
-  if not P then P = {}; S.cache[prelude] = P end
-  local F = P[tex]
+  local F = P and P[tex]
   if not F then
+    if S.n >= M._limits.cache_records then evict(0, true, 1) end
+    if S.n >= M._limits.cache_records then
+      free_slot(B, key)
+      return nil
+    end
+    P = S.cache[prelude]
+    if not P then P = {}; S.cache[prelude] = P end
     F = { fit = {}, fit_order = {}, waiters = {}, users = {}, bytes = 0, pre = prelude, tex = tex }
     P[tex] = F
     S.n = S.n + 1
@@ -1057,6 +1135,11 @@ local function math_block(cctx, tex, spec)
       f.users[rctx.buf] = S.tick                       -- its result is wanted at this width
       return nil
     elseif f.err then
+      if f.users then f.users[rctx.buf] = S.tick end
+      if #F.fit_order > FIT_MAX then
+        trim_fit(F, avail)
+        account(F)
+      end
       free_slot(B, key)                                -- too wide or too large for this width
       return nil
     end
@@ -1066,6 +1149,10 @@ local function math_block(cctx, tex, spec)
   M.stats.hits = M.stats.hits + 1
   R.used = S.tick
   R.users[rctx.buf] = S.tick
+  if #F.fit_order > FIT_MAX then
+    trim_fit(F, avail)
+    account(F)
+  end
   local bottom = last + math.max(0, R.rows - (last - first + 1))
   local sp = B.span[key]
   if sp then sp[1], sp[2] = first, bottom else B.span[key] = { first, bottom } end
@@ -1197,6 +1284,7 @@ function M.begin(nb, win, edit_idx)
   S.tick = S.tick + 1
   local B = buffer_state(nb)
   B.t_begin = M._now()
+  B.t_end = nil
   B.ask = nil                                          -- this render does what was asked of it
   S.starved[nb.buf] = nil                              -- this render asks for what it can
   forget_gone(nb.buf)
@@ -1223,8 +1311,9 @@ function M.begin(nb, win, edit_idx)
     bot = vim.fn.line("w$", win) - 1
   end
   B.tick = S.tick
+  local edit_slots = (edit_idx and keys[edit_idx] and B.cells[keys[edit_idx]]) or 0
   return { nb = nb, buf = nb.buf, B = B, fg = fg, seen = seen, keys = keys, at = at, used = {},
-           top = top, bot = bot, tx = 0, txb = 0, deferred = false, landed = {} }
+           slots = edit_slots, top = top, bot = bot, tx = 0, txb = 0, deferred = false, landed = {} }
 end
 
 -- For one markdown cell that is rendered (not edited); idx is its index in
@@ -1261,7 +1350,8 @@ end
 function M.finish(rctx)
   local B = rctx.B
   local now = M._now()
-  B.dur = B.t_begin and now - B.t_begin or 0
+  B.t_end = now
+  B.dur = B.t_begin and math.max(0, now - B.t_begin) or 0
   for id, n in pairs(B.cells) do
     if not rctx.seen[id] then
       for k = 1, n do free_slot(B, slot_key(B.buf, id, k)) end
@@ -1322,6 +1412,7 @@ function M.status()
   end
   return {
     renderer = S.cfg.renderer,
+    scale = S.cfg.scale,
     active = why == nil,
     why = why,
     lib = S.lib,

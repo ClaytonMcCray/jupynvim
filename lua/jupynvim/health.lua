@@ -103,40 +103,6 @@ function M._palette(h)
   for _, what in ipairs(r.ignored) do h.warn("palette: ignored " .. what) end
 end
 
--- The ink colour a math image would have: "#rrggbb", as the math module
--- reports it, else from the highlight groups it reads.
-local function math_fg(st)
-  if type(st.fg) == "string" and st.fg:match("^#%x%x%x%x%x%x$") then return st.fg end
-  for _, name in ipairs({ "JupynvimMathImage", "JupynvimMdMathBlock", "Normal" }) do
-    local ok, hl = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false, create = false })
-    if ok and type(hl) == "table" and type(hl.fg) == "number" then
-      return ("#%06x"):format(hl.fg % 0x1000000)
-    end
-  end
-  return vim.o.background == "light" and "#24292e" or "#d0d0d0"
-end
-
--- The terminal's cell size in pixels, asked here when the math module has
--- not asked yet (it asks once it has the library, at a notebook's first
--- render): one MATH_CELL call, a few system calls that never wait on the
--- terminal. Rounded and clamped as the module does it; nil when the
--- terminal tells no size.
-local function measure_cell(N)
-  local kind = N.KIND and N.KIND.MATH_CELL
-  if not kind then return nil end
-  local okc, ok, out = pcall(N.call, kind, "")
-  if not (okc and ok and type(out) == "string" and out:sub(1, 6) == "JNC 1\n") then return nil end
-  out = out:sub(1, 256)
-  local t = {}
-  for _, k in ipairs({ "cols", "rows", "xpixel", "ypixel" }) do
-    t[k] = tonumber(out:match("\n" .. k .. " (%d+)\n"))
-    if not t[k] or t[k] <= 0 then return nil end
-  end
-  local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
-  return { w = clamp(math.floor(t.xpixel / t.cols + 0.5), 4, 256),
-           h = clamp(math.floor(t.ypixel / t.rows + 0.5), 4, 512), source = "terminal" }
-end
-
 -- Display math shown as images (lua/jupynvim/notebook/mathimage.lua): can a
 -- formula be an image here, and if not, why. Its own section, after the
 -- palette's, with the palette's gate: it reports only on a library that is
@@ -215,7 +181,9 @@ function M._math(h)
     local ok2, st2 = pcall(MI.status)
     if ok2 and type(st2) == "table" then st = st2 end
   end
-  local cell = type(st.cell) == "table" and st.cell or measure_cell(N) or {}
+  local cell = type(st.cell) == "table" and st.cell
+    or (type(MI._measure_cell) == "function" and MI._measure_cell(N))
+    or {}
   local w, ht = tonumber(cell.w), tonumber(cell.h)
   if not (w and ht) then
     local nominal = type(MI._nominal) == "table" and MI._nominal or {}
@@ -230,12 +198,17 @@ function M._math(h)
       { "Set math.cell_px = { w = ..., h = ... } in setup()" })
   end
   -- a typeset of x^2 at that cell size
-  local cfg = type(jc.math) == "table" and jc.math or {}
-  local scale = tonumber(cfg.scale)
-  if not (scale and scale >= 0.5 and scale <= 3) then scale = 1 end
+  local scale = tonumber(st.scale)
+  if not (scale and scale >= 0.5 and scale <= 3) then
+    local cfg = type(jc.math) == "table" and jc.math or {}
+    scale = tonumber(cfg.scale)
+    if not (scale and scale >= 0.5 and scale <= 3) then scale = 1 end
+  end
+  local fg = type(st.fg) == "string" and st.fg:match("^#%x%x%x%x%x%x$") and st.fg
+    or (vim.o.background == "light" and "#24292e" or "#d0d0d0")
   local tex = "x^2"
   local req = ("JNM 1\nfg %s\ncell %d %d\nscale %s\nmax %d %d\npre 0\ntex %d\n\n%s"):format(
-    math_fg(st), w, ht, tostring(scale), 297, 60, #tex, tex)
+    fg, w, ht, tostring(scale), 297, 60, #tex, tex)
   local t0 = vim.uv.hrtime()
   local okc, ok, out = pcall(N.call, kind, req)
   local ms = (vim.uv.hrtime() - t0) / 1e6

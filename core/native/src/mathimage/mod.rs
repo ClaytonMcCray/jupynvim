@@ -164,7 +164,7 @@ pub fn typeset(req: &wire::Request<'_>, cancel: &AtomicBool) -> Result<Typeset, 
     let cv = raster::plan(&dl, req.cell_w, req.cell_h, req.scale, req.max_cols, req.max_rows)?;
     let rgba = raster::draw(&dl, &cv, cancel)?;
     stop(cancel)?;
-    let png = pngenc::encode_rgba(&rgba, cv.width, cv.height)?;
+    let png = pngenc::encode_rgba(&rgba, cv.width, cv.height, MAX_PNG, cancel)?;
     check_png_len(png.len())?;
     Ok(Typeset {
         width: cv.width,

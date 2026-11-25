@@ -206,9 +206,99 @@ section("I. image.lua", function()
   chk("I19 with the rest of the cycle live, a new id equals none of them (it takes the freed one)",
     idn ~= nil and not clash and idn == freed, ("new %s, freed %s"):format(tostring(idn), tostring(freed)))
   local idx
+  reset_out()
   Image.ensure_transmitted("idx", PNG, function(id) idx = id end,
     { renderer = "placeholder", rows = 1, cols = 1, content_id = "xx" })
-  chk("I20 with every id of the cycle live, an allocation still ends (one cycle of tries)", idx ~= nil)
+  local all_intact = Image._placements.idn and Image._placements.idn.image_id == freed
+  for k = 1, 8 do
+    if k ~= 4 then
+      local p = Image._placements["id" .. k]
+      if not (p and p.image_id == ids[k]) then all_intact = false end
+    end
+  end
+  chk("I20 with every id of the cycle live, allocation returns nil and leaves every live placement intact",
+    idx == nil and Image._placements.idx == nil and #ui_out == 0 and all_intact,
+    ("idx=%s, writes=%d, intact=%s"):format(tostring(idx), #ui_out, tostring(all_intact)))
+
+  local idx_kitty
+  reset_out()
+  Image.ensure_transmitted("idx_kitty", PNG, function(id) idx_kitty = id end,
+    { renderer = "kitty", content_id = "xk" })
+  chk("I20b direct kitty renderer also returns nil when every id of the cycle is live",
+    idx_kitty == nil and Image._placements.idx_kitty == nil and #ui_out == 0)
+
+  do
+    local real_exec, real_sys = vim.fn.executable, vim.fn.system
+    local id_chafa, id_chafa_hit
+    local okc, errc = pcall(function()
+      vim.fn.executable = function(name) return name == "chafa" and 1 or real_exec(name) end
+      vim.fn.system = function(cmd, ...)
+        if type(cmd) == "string" and cmd:find("^chafa ") then return real_sys("printf '##\\n'") end
+        return real_sys(cmd, ...)
+      end
+      reset_out()
+      Image.ensure_transmitted("id_chafa", PNG, function(id) id_chafa = id end,
+        { renderer = "chafa", content_id = "xc" })
+      Image.ensure_transmitted("id_chafa", PNG, function(id) id_chafa_hit = id end,
+        { renderer = "chafa", content_id = "xc" })
+    end)
+    vim.fn.executable, vim.fn.system = real_exec, real_sys
+    local pch = Image._placements.id_chafa
+    Image.clear_for_cell("id_chafa")
+    chk("I20c chafa does not need a kitty id, renders when the id cycle is full, hits cache, and clears cleanly",
+      okc and id_chafa == true and id_chafa_hit == true and pch ~= nil and pch.renderer == "chafa"
+        and pch.image_id == nil and #ui_out == 0 and Image._placements.id_chafa == nil,
+      okc and vim.inspect({ id_chafa, id_chafa_hit, pch and pch.image_id, #ui_out }) or tostring(errc))
+  end
+
+  do
+    local real_exec, real_sys = vim.fn.executable, vim.fn.system
+    local id_fb, ascii_fb
+    local okp, errp = pcall(function()
+      vim.fn.executable = function(name)
+        if name == "magick" or name == "convert" then return 0 end
+        if name == "chafa" then return 1 end
+        return real_exec(name)
+      end
+      vim.fn.system = function(cmd, ...)
+        if type(cmd) == "string" and cmd:find("^chafa ") then return real_sys("printf '##\\n'") end
+        return real_sys(cmd, ...)
+      end
+      reset_out()
+      Image.ensure_transmitted("id_kchafa", PNG, function(id) id_fb = id end,
+        { renderer = "kitty", mime = "image/jpeg", content_id = "xkf" })
+      Image.place_at_screen_row("id_kchafa", 5, 5, 10, 20)
+      ascii_fb = Image.ascii_lines_for("id_kchafa")
+    end)
+    vim.fn.executable, vim.fn.system = real_exec, real_sys
+    local pfb = Image._placements.id_kchafa
+    Image.clear_for_cell("id_kchafa")
+    chk("I20d place_at_screen_row is a safe no-op when kitty falls back to chafa",
+      okp and id_fb == true and pfb ~= nil and pfb.renderer == "chafa" and pfb.placed_row == nil
+        and ascii_fb ~= nil and #ascii_fb == 1 and #ui_out == 0,
+      okp and vim.inspect({ id_fb, pfb and pfb.renderer, ascii_fb, #ui_out }) or tostring(errp))
+  end
+
+  -- direct _placements mutations stay in sync with next_image_id(), including
+  -- two keys sharing one image_id and direct key nilling
+  Image.clear_for_cell("idn")
+  Image._placements.ext1 = { renderer = "placeholder", image_id = freed, rows = 1, cols = 1 }
+  Image._placements.ext2 = { renderer = "placeholder", image_id = freed, rows = 1, cols = 1 }
+  local id_ext_full
+  Image.ensure_transmitted("ext_full", PNG, function(id) id_ext_full = id end,
+    { renderer = "placeholder", rows = 1, cols = 1, content_id = "ef" })
+  Image._placements.ext1 = nil
+  local id_ext_half
+  Image.ensure_transmitted("ext_half", PNG, function(id) id_ext_half = id end,
+    { renderer = "placeholder", rows = 1, cols = 1, content_id = "eh" })
+  Image._placements.ext2 = nil
+  local id_ext_free
+  Image.ensure_transmitted("ext_free", PNG, function(id) id_ext_free = id end,
+    { renderer = "placeholder", rows = 1, cols = 1, content_id = "er" })
+  chk("I21 direct _placements inserts and nils stay in sync with live ids (including shared ids)",
+    id_ext_full == nil and id_ext_half == nil and id_ext_free == freed,
+    ("full=%s half=%s free=%s want=%s"):format(
+      tostring(id_ext_full), tostring(id_ext_half), tostring(id_ext_free), tostring(freed)))
   Image._id_spread = 24
   Image.clear_all()
 end)
@@ -1868,6 +1958,373 @@ section("M30. only a job that was most likely running past 10 s counts towards g
   vim.api.nvim_win_set_buf(win, prev)
   chk("M30.8 the slot count agreed with the jobs at every step", agree, where)
   MI._now = REAL_NOW
+end)
+
+section("M31. concurrent widths beyond FIT_MAX", function()
+  fresh(new_fake())
+  local widths = { 20, 21, 22, 23, 24 }
+  local nbs = {}
+  for k = 1, 5 do nbs[k] = new_nb({ md("fw" .. k, { "\\sum_i x_i" }) }) end
+  activate(nbs[1])
+  for k = 1, 5 do render(nbs[k], { width = widths[k] }) end
+  chk("M31.1 five concurrent narrow widths submit five jobs", #fake.jobs == 5, #fake.jobs)
+  local U = 500
+  for k = 1, 5 do answer(fake.jobs[k], widths[k], 2, true, { b64 = blob(U) }) end
+  local F = MI._S.cache[""] and MI._S.cache[""]["\\sum_i x_i"]
+  local all_hit = true
+  for k = 1, 5 do
+    local o = render(nbs[k], { width = widths[k] })
+    if not (o and o[1][1] and o[1][1].cols == widths[k]) then all_hit = false end
+  end
+  chk("M31.2 all five active widths stay cached with no self-eviction or re-submit livelock",
+    all_hit and #fake.jobs == 5 and F ~= nil and #F.fit_order == 5 and MI.status().bytes == 5 * U,
+    vim.inspect({ all_hit, #fake.jobs, F and #F.fit_order, MI.status().bytes }))
+  -- first buffer switches to another formula, so width 20 is no longer in use
+  nbs[1].cells[1].blocks = { "other" }
+  render(nbs[1], { width = widths[1] })
+  local o2 = render(nbs[2], { width = widths[2] })
+  chk("M31.3 once a width leaves use, a hit trims back to FIT_MAX (4) and accounts bytes",
+    o2 and o2[1][1] ~= nil and #F.fit_order == 4 and F.fit[20] == nil and MI.status().bytes == 4 * U,
+    vim.inspect({ F and #F.fit_order, F and F.fit[20] ~= nil, MI.status().bytes }))
+  -- single buffer stepping through five widths sequentially never self-evicts
+  -- the newest width and keeps fit_order deduplicated at FIT_MAX
+  fresh(new_fake())
+  local single = new_nb({ md("fs", { "\\int_0^1 f" }) })
+  activate(single)
+  for k = 1, 5 do
+    local w = 20 + k
+    render(single, { width = w })
+    answer(fake.jobs[#fake.jobs], w, 2, true, { b64 = blob(U) })
+    local o = render(single, { width = w })
+    if not (o and o[1][1] and o[1][1].cols == w) then all_hit = false end
+  end
+  local Fs = MI._S.cache[""] and MI._S.cache[""]["\\int_0^1 f"]
+  local seen_w, dup = {}, false
+  for _, w in ipairs(Fs and Fs.fit_order or {}) do
+    if seen_w[w] then dup = true end
+    seen_w[w] = true
+  end
+  chk("M31.4 five sequential widths on one buffer keep FIT_MAX entries, newest kept, no duplicates",
+    all_hit and Fs ~= nil and #Fs.fit_order == 4 and Fs.fit[25] ~= nil and Fs.fit[21] == nil
+      and not dup and MI.status().bytes == 4 * U,
+    vim.inspect({ Fs and Fs.fit_order, MI.status().bytes }))
+end)
+
+section("M32. per-buffer slot bound and hard record cap", function()
+  local L = MI._limits
+  chk("M32.0 default bounds are 1536 buffer_slots and 2048 cache_records",
+    L.buffer_slots == 1536 and L.cache_records == 2048, vim.inspect(L))
+  local saved_bs, saved_cr = L.buffer_slots, L.cache_records
+  local ok, err = pcall(function()
+    fresh(new_fake())
+    L.buffer_slots = 3
+    local nb = new_nb({ md("bs1", { "a1", "a2", "a3", "a4", "a5" }) })
+    activate(nb)
+    render(nb)
+    chk("M32.1 buffer_slots = 3 submits only the first three blocks",
+      #fake.jobs == 3 and MI.status().slots == 3, ("%d jobs, %d slots"):format(#fake.jobs, MI.status().slots))
+    for _, j in ipairs(fake.jobs) do answer(j, 2, 1, false) end
+    local o = render(nb)
+    chk("M32.2 blocks 1..3 are images and 4..5 stay text",
+      o[1][1] ~= nil and o[1][2] ~= nil and o[1][3] ~= nil and o[1][4] == nil and o[1][5] == nil
+        and Image._placements[slot(nb.buf, "bs1", 4)] == nil)
+    -- raise to 5, populate all 5 slots, then lower to 3: excess slots are freed
+    L.buffer_slots = 5
+    render(nb)
+    for k = 4, #fake.jobs do answer(fake.jobs[k], 2, 1, false) end
+    o = render(nb)
+    local had5 = o[1][5] ~= nil and Image._placements[slot(nb.buf, "bs1", 5)] ~= nil
+    L.buffer_slots = 3
+    render(nb)
+    chk("M32.3 lowering buffer_slots frees excess prior slots cleanly",
+      had5 and MI.status().slots == 3 and Image._placements[slot(nb.buf, "bs1", 3)] ~= nil
+        and Image._placements[slot(nb.buf, "bs1", 4)] == nil and Image._placements[slot(nb.buf, "bs1", 5)] == nil)
+    -- edited cell's kept slots count toward buffer_slots
+    local nb_ed = new_nb({ md("e1", { "u1", "u2" }), md("e2", { "u3", "u4" }) })
+    L.buffer_slots = 4
+    render(nb_ed)
+    for _, j in ipairs(fake.jobs) do answer(j, 2, 1, false) end
+    render(nb_ed)
+    L.buffer_slots = 3
+    o = render(nb_ed, { edit = 1 })
+    chk("M32.4 an edited cell's kept slots count toward buffer_slots",
+      o[2][1] ~= nil and o[2][2] == nil and Image._placements[slot(nb_ed.buf, "e2", 2)] == nil
+        and MI.status().slots == 6, -- 3 in nb + 3 in nb_ed
+      vim.inspect({ o[2][1] ~= nil, o[2][2] ~= nil, MI.status().slots }))
+
+    -- hard cache_records cap
+    L.buffer_slots = saved_bs
+    L.cache_records = 3
+    fresh(new_fake())
+    local nb_cr = new_nb({ md("cr1", { "c1", "c2", "c3", "c4", "c5" }) })
+    activate(nb_cr)
+    render(nb_cr)
+    chk("M32.5 cache_records = 3 caps cached records at 3 and leaves blocks 4..5 text",
+      MI.status().records == 3 and #fake.jobs == 3,
+      ("%d records, %d jobs"):format(MI.status().records, #fake.jobs))
+    for _, j in ipairs(fake.jobs) do answer(j, 2, 1, false) end
+    o = render(nb_cr)
+    chk("M32.6 the three cached blocks become images while 4..5 remain text with no new jobs",
+      o[1][1] ~= nil and o[1][2] ~= nil and o[1][3] ~= nil and o[1][4] == nil and o[1][5] == nil
+        and MI.status().records == 3 and #fake.jobs == 3)
+    -- once old records go out of use, a new formula evicts them and gets a job
+    nb_cr.cells[1].blocks = { "c_new" }
+    render(nb_cr)
+    chk("M32.7 after old formulas leave use, unused records evict so a new formula is accepted",
+      MI.status().records <= 3 and #fake.jobs == 4 and fake.jobs[4].data:sub(-5) == "c_new",
+      ("%d records, %d jobs"):format(MI.status().records, #fake.jobs))
+
+    -- cross-bound dry-memo checks: record-dry must not block same-tick byte eviction,
+    -- and byte-dry must not block same-tick record eviction
+    local saved_cb = L.cache_bytes
+    local okx, errx = pcall(function()
+      local U = 4000
+      L.cache_records = 3
+      L.cache_bytes = 2.5 * U
+      fresh(new_fake())
+      local nb_rb = new_nb({ md("rb1", { "b1", "b2", "b3" }) })
+      activate(nb_rb)
+      render(nb_rb, { width = 80 })
+      local by = {}
+      for _, j in ipairs(fake.jobs) do by[j.data:sub(-2)] = j end
+      answer(by.b1, 30, 1, false, { b64 = blob(U) })
+      answer(by.b2, 30, 1, false, { b64 = blob(U) })
+      answer(by.b3, 2, 1, false, { b64 = blob(100) })
+      render(nb_rb, { width = 80 })
+      -- narrow to 20 and add b4: b1.nat/b2.nat leave use while all 3 records stay in use,
+      -- so b4 marks records dry on this tick; then b1's width-20 answer arrives on the same tick
+      nb_rb.cells[1].blocks = { "b1", "b2", "b3", "b4" }
+      render(nb_rb, { width = 20 })
+      local jb1_20 = job_of("b1")
+      local b0 = MI.stats.budget
+      answer(jb1_20, 20, 1, true, { b64 = blob(U) })
+      local F1 = MI._S.cache[""] and MI._S.cache[""].b1
+      chk("M32.8 record-dry memo does not block same-tick byte eviction of unused widths",
+        MI.stats.budget == b0 and F1 ~= nil and F1.fit[20] ~= nil and F1.fit[20].b64 ~= nil
+          and MI.status().bytes <= L.cache_bytes,
+        vim.inspect({ MI.stats.budget - b0, F1 and F1.fit[20] and F1.fit[20].err, MI.status().bytes }))
+
+      -- reverse direction: byte-dry on this tick at S.n == cache_records must not block
+      -- same-tick record eviction of an unused record
+      fresh(new_fake())
+      local nbA = new_nb({ md("da", { "d1", "d2", "d3" }) })
+      local nbB = new_nb({ md("db", { "d1" }) })
+      activate(nbA)
+      render(nbA, { width = 80 })
+      local by2 = {}
+      for _, j in ipairs(fake.jobs) do by2[j.data:sub(-2)] = j end
+      answer(by2.d1, 30, 1, false, { b64 = blob(U) })
+      answer(by2.d2, 30, 1, false, { b64 = blob(U) })
+      fail(by2.d3, "math: parse: bad")
+      render(nbA, { width = 80 })
+      render(nbB, { width = 20 })
+      local jd1_20 = job_of("d1")
+      -- on one render tick of nbA (dropping d3): d1 and d2 stay in use, jd1_20 hits the byte
+      -- budget and marks bytes dry, then d4 arrives on the same tick and must evict unused d3
+      nbA.cells[1].blocks = { "d1", "d2", "d4" }
+      local rctx = MI.begin(nbA)
+      local cctx = MI.cell(rctx, nbA.cells[1], 1)
+      cctx.math_block("d1", { first = 1, last = 2, indent = 0, width = 80 })
+      cctx.math_block("d2", { first = 4, last = 5, indent = 0, width = 80 })
+      local b1 = MI.stats.budget
+      answer(jd1_20, 20, 1, true, { b64 = blob(U) })
+      local n_before_d4 = #fake.jobs
+      cctx.math_block("d4", { first = 7, last = 8, indent = 0, width = 80 })
+      MI.cell_done(cctx)
+      MI.finish(rctx)
+      chk("M32.9 byte-dry memo does not block same-tick record eviction of an unused record",
+        MI.stats.budget == b1 + 1 and #fake.jobs == n_before_d4 + 1
+          and fake.jobs[#fake.jobs].data:sub(-2) == "d4" and MI.status().records <= 3,
+        vim.inspect({ MI.stats.budget - b1, #fake.jobs - n_before_d4, MI.status().records }))
+    end)
+    L.cache_bytes = saved_cb
+    if not okx then error(errx, 0) end
+  end)
+  L.buffer_slots, L.cache_records = saved_bs, saved_cr
+  chk("M32 ran to the end", ok, tostring(err))
+end)
+
+section("M33. slow-render pacing floor and batch-ordered watchdog", function()
+  local L = MI._limits
+  local saved_rb = L.render_bytes
+  local ok, err = pcall(function()
+    fresh(new_fake())
+    L.render_bytes = 1500
+    local clock = 1000
+    MI._now = function() return clock end
+    local defers = {}
+    MI._defer = function(fn, ms) defers[#defers + 1] = { fn = fn, ms = ms } end
+    local nb = new_nb({ md("sl", { "a1", "a2" }) })
+    activate(nb)
+    render(nb)
+    for _, j in ipairs(fake.jobs) do answer(j, 2, 1, false, { b64 = blob(1000) }) end
+    -- a render that takes 1200 ms and defers the second block: finish calls ask(B)
+    local r0 = refreshes_of(nb.buf)
+    defers = {}
+    clock = 5000
+    local rctx = MI.begin(nb)
+    local cctx = MI.cell(rctx, nb.cells[1], 1)
+    cctx.math_block("a1", { first = 1, last = 2, indent = 0, width = 80 })
+    cctx.math_block("a2", { first = 4, last = 5, indent = 0, width = 80 })
+    MI.cell_done(cctx)
+    clock = 6200                                      -- dur = 1200 ms (> GAP_MAX)
+    MI.finish(rctx)
+    chk("M33.1 a 1200 ms render that defers transmits schedules a 1000 ms defer and never recurses synchronously",
+      refreshes_of(nb.buf) == r0 and #defers == 1 and defers[1].ms == 1000,
+      vim.inspect({ refreshes_of(nb.buf) - r0, #defers, defers[1] and defers[1].ms }))
+    -- a 600 ms render ramps post-finish idle smoothly (600 ms > 400 ms remaining in GAP_MAX)
+    Image.clear_all()
+    defers = {}
+    clock = 8000
+    rctx = MI.begin(nb)
+    cctx = MI.cell(rctx, nb.cells[1], 1)
+    cctx.math_block("a1", { first = 1, last = 2, indent = 0, width = 80 })
+    cctx.math_block("a2", { first = 4, last = 5, indent = 0, width = 80 })
+    MI.cell_done(cctx)
+    clock = 8600                                      -- dur = 600 ms
+    MI.finish(rctx)
+    chk("M33.2 a 600 ms render yields 600 ms after finish",
+      refreshes_of(nb.buf) == r0 and #defers == 1 and defers[1].ms == 600,
+      vim.inspect({ #defers, defers[1] and defers[1].ms }))
+
+    -- older render batch's normal jobs are not marked waiting behind a later render's visible job
+    L.render_bytes = saved_rb
+    fresh(new_fake({ workers = 4 }))
+    clock = 1000
+    MI._now = function() return clock end
+    MI._S.watch_at = nil
+    local function ran(tex)
+      local j = job_of(tex)
+      local e = j and MI._S.jobs[j.id]
+      return e ~= nil and e.overdue and e.ran
+    end
+    local nv = new_nb({ md("bv", {}), { id = "bc", cell_type = "code", source = "", blocks = {} },
+                        md("bn", { "n_1", "n_2", "n_3", "n_4" }) })
+    local filler = {}
+    for i = 1, 400 do filler[i] = "line " .. i end
+    vim.api.nvim_buf_set_lines(nv.buf, 0, -1, false, filler)
+    activate(nv)
+    render(nv)                                        -- t_batch = 1000: four normal jobs
+    local win = vim.api.nvim_get_current_win()
+    local prev = vim.api.nvim_win_get_buf(win)
+    vim.api.nvim_win_set_buf(win, nv.buf)
+    vim.api.nvim_win_set_cursor(win, { 105, 0 })
+    vim.cmd("normal! zz")
+    clock = 1500
+    nv.cells[1].blocks = { "v_late" }
+    render(nv, { win = win })                         -- t_batch = 1500: one visible job
+    clock = 11100                                     -- n_1..n_4 past 10 s; v_late only 9.6 s
+    render(nv, { win = win })
+    chk("M33.3 older normal batch keeps all four running slots when a later visible job is still young",
+      job_of("v_late").opts.priority == "visible"
+        and ran("n_1") and ran("n_2") and ran("n_3") and ran("n_4")
+        and not MI._S.jobs[job_of("v_late").id].overdue,
+      vim.inspect({ ran("n_1"), ran("n_2"), ran("n_3"), ran("n_4") }))
+    clock = 12200                                     -- v_late now past 10 s; older overdue still unanswered
+    render(nv, { win = win })
+    chk("M33.4 when the later visible job goes overdue behind unanswered overdue jobs, it counts as waiting",
+      MI._S.jobs[job_of("v_late").id].overdue and not ran("v_late"))
+    -- when both batches go overdue in the same watchdog sweep, older batch still wins
+    fresh(new_fake({ workers = 4 }))
+    clock = 1000
+    MI._now = function() return clock end
+    MI._S.watch_at = nil
+    local nv2 = new_nb({ md("bv2", {}), { id = "bc2", cell_type = "code", source = "", blocks = {} },
+                         md("bn2", { "o_1", "o_2", "o_3", "o_4" }) })
+    vim.api.nvim_buf_set_lines(nv2.buf, 0, -1, false, filler)
+    vim.api.nvim_win_set_buf(win, nv2.buf)
+    vim.api.nvim_win_set_cursor(win, { 105, 0 })
+    vim.cmd("normal! zz")
+    activate(nv2)
+    render(nv2)                                       -- t_batch = 1000: four normal jobs
+    clock = 1500
+    nv2.cells[1].blocks = { "v_late2" }
+    render(nv2, { win = win })                        -- t_batch = 1500: one visible job
+    clock = 12000                                     -- all five overdue together
+    render(nv2, { win = win })
+    chk("M33.5 even in one sweep, older batch normal jobs stay ahead of a later render's visible job",
+      ran("o_1") and ran("o_2") and ran("o_3") and ran("o_4") and not ran("v_late2"))
+    vim.api.nvim_win_set_buf(win, prev)
+  end)
+  L.render_bytes = saved_rb
+  MI._now, MI._defer = REAL_NOW, REAL_DEFER
+  chk("M33 ran to the end", ok, tostring(err))
+end)
+
+section("M34. macro detection with whitespace before target control sequence", function()
+  fresh(new_fake())
+  local c1 = "\\def \\foo{\\mathbb{R}}"
+  local c2 = "\\gdef\n\\bar{x}"
+  local c3 = "\\let \\a \\b"
+  local nb = new_nb({
+    md("d1", {}, c1),
+    md("d2", {}, "prose with \\default and \\letter only"),
+    md("d3", {}, c2),
+    md("d4", {}, c3),
+    md("d5", { "\\foo + \\bar + \\a" }, "$$\\foo + \\bar + \\a$$"),
+  })
+  activate(nb)
+  render(nb)
+  local want_pre = table.concat({ c1, c2, c3 }, "\n")
+  local j = fake.jobs[1]
+  chk("M34.1 \\def, \\gdef and \\let with spaces or newlines before the macro name enter the prelude",
+    #fake.jobs == 1 and j ~= nil and req_field(j.data, "pre") == tostring(#want_pre)
+      and j.data:find(c1, 1, true) ~= nil and j.data:find(c2, 1, true) ~= nil
+      and j.data:find(c3, 1, true) ~= nil and j.data:find("\\default", 1, true) == nil,
+    j and vim.inspect(j.data))
+end)
+
+section("M35. health._math scale, _measure_cell, and unasked library invariant", function()
+  local saved_nat = package.loaded["jupynvim.native"]
+  local saved_math = J.config.math
+  local ok, err = pcall(function()
+    local f = new_fake()
+    local probe_reqs = {}
+    function f.call(kind, req)
+      f.calls = f.calls + 1
+      if kind == f.KIND.MATH_CELL then return true, CELL_14x30, 0 end
+      if kind == f.KIND.MATH then
+        probe_reqs[#probe_reqs + 1] = req
+        return true, "JNM 1\nsize 28 30\ngrid 2 1\nbase 26\nem 30.000\nshrunk 0\npng 4\n\nAAAA", 0
+      end
+      return false, "unknown", 1
+    end
+    fresh(f, { renderer = "auto", scale = 1.75 })
+    J.config.math = { renderer = "auto", scale = 1.0 }
+    package.loaded["jupynvim.native"] = f
+    local c = MI._measure_cell(f)
+    chk("M35.1 _measure_cell reads terminal cell size without changing S.lib or S.cell",
+      c ~= nil and c.w == 14 and c.h == 30 and c.source == "terminal"
+        and MI._S.lib == "unasked" and MI._S.cell == nil)
+    chk("M35.2 status().scale reports the configured math scale", MI.status().scale == 1.75)
+    local H = require("jupynvim.health")
+    local lines = {}
+    local function rec(k) return function(m) lines[#lines + 1] = k .. " " .. tostring(m) end end
+    local h = { start = rec("START"), ok = rec("OK"), info = rec("INFO"), warn = rec("WARN"), error = rec("ERROR") }
+    H._math(h)
+    chk("M35.3 health._math probes with st.scale (1.75) and leaves S.lib unasked",
+      #probe_reqs == 1 and probe_reqs[1]:find("\nscale 1.75\n", 1, true) ~= nil
+        and probe_reqs[1]:find("\ncell 14 30\n", 1, true) ~= nil
+        and MI.status().lib == "unasked",
+      vim.inspect({ probe_reqs[1], MI.status().lib }))
+    -- fallback to validated jc.math.scale when status().scale is nil
+    local real_status = MI.status
+    MI.status = function()
+      local st = real_status()
+      st.scale = nil
+      return st
+    end
+    J.config.math = { renderer = "auto", scale = 2.25 }
+    local ok2, err2 = pcall(H._math, h)
+    MI.status = real_status
+    chk("M35.4 health._math falls back to validated config.math.scale when status().scale is nil",
+      ok2 and #probe_reqs == 2 and probe_reqs[2]:find("\nscale 2.25\n", 1, true) ~= nil,
+      ok2 and probe_reqs[2] or tostring(err2))
+  end)
+  package.loaded["jupynvim.native"] = saved_nat
+  J.config.math = saved_math
+  MI.setup({ renderer = "auto" })
+  chk("M35 ran to the end", ok, tostring(err))
 end)
 
 -- ── C. setup() ──────────────────────────────────────────────────────────

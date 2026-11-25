@@ -137,7 +137,53 @@ end
 -- ---------- per-cell placement state ----------
 
 -- cell_id -> { image_id, rows, cols, png_hash, src_hash, want }
-local placements = {}
+-- live_by_id indexes image_id -> { [cell_id] = true } for O(1) id-collision
+-- checks; internal writes go through set_placement, __newindex tracks fresh
+-- key inserts into M._placements (overwriting an existing non-nil key directly
+-- without nilling first bypasses __newindex in Lua 5.1), and id_is_live lazily
+-- prunes keys removed directly from M._placements.
+local live_by_id = {}
+local function track_live(key, p)
+  local id = type(p) == "table" and p.image_id or nil
+  if id ~= nil then
+    local s = live_by_id[id]
+    if not s then s = {}; live_by_id[id] = s end
+    s[key] = true
+  end
+end
+local function untrack_live(key, p)
+  local id = type(p) == "table" and p.image_id or nil
+  if id ~= nil then
+    local s = live_by_id[id]
+    if s then
+      s[key] = nil
+      if next(s) == nil then live_by_id[id] = nil end
+    end
+  end
+end
+local placements = setmetatable({}, {
+  __newindex = function(t, k, v)
+    rawset(t, k, v)
+    if v ~= nil then track_live(k, v) end
+  end,
+})
+local function set_placement(key, p)
+  local old = rawget(placements, key)
+  if old ~= nil then untrack_live(key, old) end
+  rawset(placements, key, p)
+  if p ~= nil then track_live(key, p) end
+end
+local function id_is_live(id)
+  local s = live_by_id[id]
+  if not s then return false end
+  for k in pairs(s) do
+    local p = rawget(placements, k)
+    if type(p) == "table" and p.image_id == id then return true end
+    s[k] = nil
+  end
+  if next(s) == nil then live_by_id[id] = nil end
+  return false
+end
 M._placements = placements
 
 -- cell_id -> the src_hash of the value ensure_transmitted refused for it
@@ -700,21 +746,18 @@ local function next_image_id()
     local nrm = vim.api.nvim_get_hl(0, { name = "Normal" })
     bg = (type(nrm.bg) == "number") and (nrm.bg % 0x1000000) or 0x16161e
   end
-  local live = {}
-  for _, p in pairs(placements) do live[p.image_id] = true end
   local k = M._id_spread
-  local id
   for _ = 1, k * k * k do
     local n = NEXT_N
     NEXT_N = NEXT_N + 1
     -- spread n across the three channels, each +0..k-1 (23), so ids stay near the bg
     local off = (n % k) + (math.floor(n / k) % k) * 0x100 + (math.floor(n / (k * k)) % k) * 0x10000
-    id = (bg + off) % 0x1000000
+    local id = (bg + off) % 0x1000000
     if id == 0 then id = 0x010101 end  -- never #000000 (Kitty reads it as "default")
-    if not live[id] then return id end
+    if not id_is_live(id) then return id end
   end
-  -- every id of the cycle is held: the last one, as before ids were checked
-  return id
+  -- every id of the cycle is live: refuse rather than colliding with a live image
+  return nil
 end
 
 -- Generate ASCII art via chafa for the PNG and CACHE it per cell hash.
@@ -1675,7 +1718,7 @@ end
 -- this image and report nothing, so it does not cover the newer one.
 local function superseded(cell_id, opts, id, callback)
   if opts._gen and gen[cell_id] ~= opts._gen then
-    kitty_call_async("kitty_clear_image", { image_id = id })
+    if id then kitty_call_async("kitty_clear_image", { image_id = id }) end
     callback(nil)
     return true
   end
@@ -1705,7 +1748,7 @@ function M.ensure_transmitted(cell_id, b64, callback, opts)
   local want = opts._want or renderer
   local existing = placements[cell_id]
   if existing and existing.src_hash == src_hash and existing.want == want then
-    callback(existing.image_id)
+    callback(existing.image_id or (existing.renderer == "chafa" and true or nil))
     return
   end
   if refused[cell_id] == src_hash then
@@ -1731,7 +1774,9 @@ function M.ensure_transmitted(cell_id, b64, callback, opts)
       -- the image this one replaced is still held by the terminal; free it
       if id and existing and existing.image_id ~= id and placements[cell_id] ~= existing then
         stop_timer(existing)
-        kitty_call_async("kitty_clear_image", { image_id = existing.image_id })
+        if existing.image_id then
+          kitty_call_async("kitty_clear_image", { image_id = existing.image_id })
+        end
       end
       done(id)
     end
@@ -1753,8 +1798,8 @@ function M.ensure_transmitted(cell_id, b64, callback, opts)
     local old = placements[cell_id]
     if old then
       stop_timer(old)
-      kitty_call_async("kitty_clear_image", { image_id = old.image_id })
-      placements[cell_id] = nil
+      if old.image_id then kitty_call_async("kitty_clear_image", { image_id = old.image_id }) end
+      set_placement(cell_id, nil)
     end
     callback(nil)
     return
@@ -1781,7 +1826,28 @@ function M.ensure_transmitted(cell_id, b64, callback, opts)
     end)
     return
   end
+
+  if renderer == "chafa" and vim.fn.executable("chafa") == 1 then
+    ascii_art_for(b64, function(lines)
+      if lines then
+        if superseded(cell_id, opts, nil, callback) then return end
+        set_placement(cell_id, {
+          image_id = nil, png_hash = h, b64 = b64, src_hash = src_hash, want = want,
+          ascii_lines = lines, placement_id = nil, renderer = "chafa",
+        })
+        callback(true)
+      else
+        callback(nil)
+      end
+    end)
+    return
+  end
+
   local id = next_image_id()
+  if not id then
+    callback(nil)
+    return
+  end
 
   if renderer == "placeholder" then
     -- Real PNG via Kitty Unicode placeholder protocol: the image stays
@@ -1804,7 +1870,7 @@ function M.ensure_transmitted(cell_id, b64, callback, opts)
       placement_id = 1, renderer = "placeholder",
       rows = rows, cols = cols,
     }
-    placements[cell_id] = p
+    set_placement(cell_id, p)
     -- one-time cleanup: drop any anonymous placements this image id may
     -- have accumulated in the terminal (older sessions used a=T per
     -- frame), leaving exactly the explicit p=1 placement
@@ -1834,33 +1900,17 @@ function M.ensure_transmitted(cell_id, b64, callback, opts)
     return
   end
 
-  if renderer == "chafa" and vim.fn.executable("chafa") == 1 then
-    ascii_art_for(b64, function(lines)
-      if lines then
-        if superseded(cell_id, opts, id, callback) then return end
-        placements[cell_id] = {
-          image_id = id, png_hash = h, b64 = b64, src_hash = src_hash, want = want,
-          ascii_lines = lines, placement_id = id, renderer = "chafa",
-        }
-        callback(id)
-      else
-        callback(nil)
-      end
-    end)
-    return
-  end
-
   local _, terr = kitty_call_sync("kitty_transmit_only", { image_id = id, png_b64 = b64 })
   if terr then
     callback(nil)
     return
   end
   if superseded(cell_id, opts, id, callback) then return end
-  placements[cell_id] = {
+  set_placement(cell_id, {
     image_id = id, png_hash = h, b64 = b64, src_hash = src_hash, want = want,
     placement_id = id, placed_row = nil, placed_col = nil,
     renderer = "kitty",
-  }
+  })
   callback(id)
 end
 
@@ -1969,7 +2019,7 @@ end
 -- Use M.force_replace(cell_id) to allow re-placement (called when cell re-runs).
 function M.place_at_screen_row(cell_id, screen_row, screen_col, rows, cols)
   local p = placements[cell_id]
-  if not p then return end
+  if not p or p.renderer ~= "kitty" or not p.image_id then return end
   if p.placed_row then return end  -- already placed; don't move
   local _, perr = kitty_call_sync("kitty_place", {
     image_id = p.image_id, placement_id = p.placement_id,
@@ -2045,8 +2095,8 @@ function M.clear_for_cell(cell_id)
   local p = placements[cell_id]
   if not p then return end
   stop_timer(p)
-  kitty_call_async("kitty_clear_image", { image_id = p.image_id })
-  placements[cell_id] = nil
+  if p.image_id then kitty_call_async("kitty_clear_image", { image_id = p.image_id }) end
+  set_placement(cell_id, nil)
 end
 
 -- The owner of a code cell's image outputs is that cell in one notebook
@@ -2087,8 +2137,9 @@ end
 function M.clear_all()
   for k, p in pairs(placements) do
     stop_timer(p)
-    placements[k] = nil
+    set_placement(k, nil)
   end
+  live_by_id = {}
   for k in pairs(key_owner) do key_owner[k] = nil end
   for k in pairs(visible_probe) do visible_probe[k] = nil end
   for k in pairs(refused) do refused[k] = nil end

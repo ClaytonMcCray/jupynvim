@@ -115,9 +115,23 @@ local cases = {
   { [[\max\{a,b\}]], "max{a,b}" },
   -- \colon is punctuation, not a relation
   { [[f\colon X\to Y]], "f: X → Y" },
-  -- no gap after a non-ASCII opening bracket
+  -- no gap after a non-ASCII opening bracket or before a non-ASCII closing bracket
   { [[\langle x, y\rangle]], "⟨x, y⟩" },
+  { [[\langle x \rangle]], "⟨x⟩" },
   { [[\lfloor x\rfloor]], "⌊x⌋" },
+  { [[\lfloor x \rfloor]], "⌊x⌋" },
+  { [[\lceil x \rceil]], "⌈x⌉" },
+  { [[\ulcorner x \urcorner]], "⌜x⌝" },
+  { [[\llcorner x \lrcorner]], "⌞x⌟" },
+  { [[\lgroup x \rgroup]], "⟮x⟯" },
+  -- multi-line % comments skip to end of line and trim leading blanks on next line
+  { "a % note\n + b", "a + b" },
+  { "a% note\n + b", "a+ b" },
+  { "a % c1\n  % c2\n  b", "a b" },
+  { "a % note\r\n\t + b", "a + b" },
+  -- distinct accents stack; repeated accent deduplicates
+  { [[\hat{\dot{x}}]], "x\u{0307}\u{0302}" },
+  { [[\overline{A\overline{B}}]], "A\u{0305}B\u{0305}" },
 }
 for _, c in ipairs(cases) do
   local ok, got = pcall(MT.render, c[1])
@@ -195,31 +209,39 @@ for _, line in ipairs(lines) do
     if not b then break end
     local inner = line:sub(a + open, b - 1)
     bodies = bodies + 1
-    local ok, got = pcall(MT.render, inner)
+    local ok, got = pcall(MT._render_raw, inner)
     if not ok or type(got) ~= "string" then
       fail("fixture body raised: " .. inner .. " => [" .. tostring(got) .. "] want [string]")
+    end
+    local rok, rgot = pcall(MT.render, inner)
+    if not rok or type(rgot) ~= "string" then
+      fail("fixture body render raised: " .. inner .. " => [" .. tostring(rgot) .. "] want [string]")
     end
     p = b + open
   end
 end
 if bodies == 0 then fail("no math bodies found in " .. fixture) end
 
--- 4. hostile input never raises and nests safely
+-- 4. hostile input never raises in _render_raw and nests safely
 for _, s in ipairs({ "\\", "{", "}", "^", "_", "\\frac", "\\sqrt[", "\\left", "\\begin{",
   string.rep("{", 5000) .. "x", string.rep("\\frac", 5000), string.rep("x^{", 3000),
   "\255\254", "\\not", "\\\\[" }) do
-  local ok, got = pcall(MT.render, s)
+  local ok, got = pcall(MT._render_raw, s)
   if not ok or type(got) ~= "string" then
-    fail(s:sub(1, 20) .. " => [" .. tostring(got) .. "] want [string]")
+    fail("_render_raw " .. s:sub(1, 20) .. " => [" .. tostring(got) .. "] want [string]")
+  end
+  local rok, rgot = pcall(MT.render, s)
+  if not rok or type(rgot) ~= "string" then
+    fail("render " .. s:sub(1, 20) .. " => [" .. tostring(rgot) .. "] want [string]")
   end
 end
 
--- 5. hostile input stays bounded: output budget, accent nesting, NUL, speed
+-- 5. hostile input stays bounded: output budget, accent/font nesting, NUL, speed, cache bytes
 do
   -- (a) 30 nested accents would be 2^30 chars if each level re-marked every
   -- char; output must stay within the 8 * #input + 256 byte budget.
   local s = string.rep("\\hat{", 30) .. "x" .. string.rep("}", 30)
-  local ok, got = pcall(MT.render, s)
+  local ok, got = pcall(MT._render_raw, s)
   if not ok or type(got) ~= "string" or #got > 8 * #s + 256 then
     fail("nested \\hat x30 => " .. (ok and type(got) == "string" and (#got .. " bytes") or tostring(got))
       .. " want <= " .. (8 * #s + 256) .. " bytes")
@@ -231,13 +253,53 @@ do
   -- (c) Neovim cuts virt_text at NUL, so NUL shows as U+2400.
   got = MT.render("x\0y")
   if got ~= "x\u{2400}y" then fail("x<NUL>y => [" .. got .. "] want [x\u{2400}y]") end
-  -- (d) output is joined once, not rebuilt per piece.
+  -- (d) output is joined once, not rebuilt per piece; oversized entries skip the cache.
+  local _, bytes_before = MT._cache_stats()
   s = string.rep("a ", 80000)
   local t0 = vim.uv.hrtime()
   got = MT.render(s)
   local ms = (vim.uv.hrtime() - t0) / 1e6
   if got ~= vim.trim(s) then fail("'a ' x80000 output differs from the input trimmed") end
   if ms >= 1000 then fail(("'a ' x80000 took %.0f ms, want < 1000"):format(ms)) end
+  local _, bytes_after = MT._cache_stats()
+  if bytes_after ~= bytes_before then
+    fail(("oversized 160 KB entry cached: bytes %d -> %d"):format(bytes_before, bytes_after))
+  end
+  -- (e) 60x nested \hat and \mathbf stay fast and allocation-bounded.
+  local h60 = string.rep("\\hat{", 60) .. string.rep("x", 200) .. string.rep("}", 60)
+  local th0 = vim.uv.hrtime()
+  local hok, hgot = pcall(MT._render_raw, h60)
+  local hms = (vim.uv.hrtime() - th0) / 1e6
+  if not hok or hgot ~= string.rep("x\u{0302}", 200) then
+    fail("nested \\hat x60 wrong: " .. tostring(hgot))
+  end
+  if hms >= 200 then fail(("nested \\hat x60 took %.0f ms, want < 200"):format(hms)) end
+
+  local b60 = string.rep("\\mathbf{", 60) .. string.rep("x", 200) .. string.rep("}", 60)
+  local tb0 = vim.uv.hrtime()
+  local bok, bgot = pcall(MT._render_raw, b60)
+  local bms = (vim.uv.hrtime() - tb0) / 1e6
+  if not bok or bgot ~= string.rep("𝐱", 200) then
+    fail("nested \\mathbf x60 wrong: " .. tostring(bgot))
+  end
+  if bms >= 200 then fail(("nested \\mathbf x60 took %.0f ms, want < 200"):format(bms)) end
+
+  -- (f) cache byte cap resets cleanly above 1 MiB (well before 512 entries).
+  local pad = string.rep("a", 6000)
+  for i = 1, 120 do
+    local expr = ("k%d %s"):format(i, pad)
+    local out = MT.render(expr)
+    if out ~= expr then fail("cache byte cap render mismatch at " .. i) end
+    local _, cb = MT._cache_stats()
+    if cb > 1048576 then
+      fail(("cache_bytes exceeded 1 MiB at step %d: %d"):format(i, cb))
+      break
+    end
+  end
+  local cn, cb = MT._cache_stats()
+  if cn >= 120 or cb > 1048576 then
+    fail(("cache byte cap did not reset: n=%d bytes=%d"):format(cn, cb))
+  end
 end
 
 if failed == 0 then

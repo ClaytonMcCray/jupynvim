@@ -992,7 +992,7 @@ go, also in prose: a definition after it on the same line is not seen
 (`Growth was 50% faster. $\newcommand{\R}{\mathbb{R}}$` defines nothing), so
 put definitions on a line of their own. Macros come from at most the first
 64 markdown cells that define any (a cell counts once it contains
-`\newcommand`, `\def\` or the like, even in prose) and from at most 64 KiB of
+`\newcommand`, `\def` or the like, even in prose) and from at most 64 KiB of
 them; from the first defining cell past either limit down, display math
 shows as text rather than with a macro missing or an older meaning. A
 formula whose source line is wider than the window is drawn above that line,

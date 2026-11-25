@@ -728,6 +728,7 @@ function M.open(path, opts)
       local old = M._live_client(existing_nb)
       if old then old:call("close", { session_id = existing_nb.session_id }, function() end) end
       Notebook.remove(existing_buf)
+      pcall(function() require("jupynvim.notebook.mathimage").forget_buffer(existing_buf) end)
       pcall(function() require("jupynvim.notebook.image").clear_all() end)
       -- A notebook-aware server (ty) still holds the old document, and on
       -- reopen the same client re-attaches, which is taken as already open,
