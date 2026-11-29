@@ -808,14 +808,16 @@ fn cut_function(text: &str, decl: &str) -> (String, bool) {
     (kept.join("\n"), true)
 }
 
-/// Where `word` is in `line` and the next character is not part of a name: `load_system_fonts` is
-/// found, `load_system_fonts_with` is not.
+/// Where `word` is in `line` and not part of a longer name: `load_system_fonts` is found,
+/// `load_system_fonts_with` is not; `Builder::new(` is found, `PathBuilder::new(` is not.
 fn names_item(line: &str, word: &str) -> bool {
+    let tail_ident = word.chars().last().is_some_and(is_ident);
     let mut from = 0;
     while let Some(at) = line[from..].find(word) {
         let end = from + at + word.len();
         let before = line[..from + at].chars().last();
-        if !line[end..].chars().next().is_some_and(is_ident) && !before.is_some_and(is_ident) {
+        let after_ok = !tail_ident || !line[end..].chars().next().is_some_and(is_ident);
+        if after_ok && !before.is_some_and(is_ident) {
             return true;
         }
         from = end;
@@ -859,12 +861,41 @@ fn the_library_reads_the_environment_only_where_the_caller_runs() {
     // has one given (the pool's workers, the web client's writer and reader): a `Builder::new(` whose chain
     // sets `.stack_size(` before its `.spawn(`
     let threads = ["thread::spawn(", "thread::scope(", "Builder::new("];
+    let next_builder = |s: &str| -> Option<usize> {
+        let mut from = 0;
+        while let Some(rel) = s[from..].find("Builder::new(") {
+            let at = from + rel;
+            if !s[..at].chars().last().is_some_and(is_ident) {
+                return Some(at);
+            }
+            from = at + "Builder::new(".len();
+        }
+        None
+    };
     let sized = |body: &str, n: usize| -> bool {
-        let rest = body.lines().skip(n).collect::<Vec<_>>().join("\n");
-        let Some(at) = rest.find("Builder::new(") else { return false };
-        let chain = &rest[at..];
-        let chain = &chain[..chain.find(".spawn(").unwrap_or(chain.len())];
-        chain.contains(".stack_size(")
+        let rest = code_only(&body.lines().skip(n).collect::<Vec<_>>().join("\n"));
+        let first_line = rest.lines().next().unwrap_or("");
+        let mut from = 0;
+        let mut saw = false;
+        while let Some(rel_at) = first_line[from..].find("Builder::new(") {
+            let at = from + rel_at;
+            from = at + "Builder::new(".len();
+            if rest[..at].chars().last().is_some_and(is_ident) {
+                continue;
+            }
+            saw = true;
+            let tail = &rest[from..];
+            let sp = tail.find(".spawn(").into_iter().chain(tail.find(".spawn_scoped(")).min();
+            let stop = [sp, tail.find(';'), next_builder(tail)]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(tail.len());
+            if !sp.is_some_and(|s| s <= stop) || !tail[..stop].contains(".stack_size(") {
+                return false;
+            }
+        }
+        saw
     };
     let bare = ["load_system_fonts", "merge_config", "calculate_path"];
     let mut hits = Vec::new();
@@ -889,7 +920,7 @@ fn the_library_reads_the_environment_only_where_the_caller_runs() {
                 }
             }
             for b in threads {
-                if line.contains(b) && !(b == "Builder::new(" && sized(&body, n)) {
+                if names_item(line, b) && !(b == "Builder::new(" && sized(&body, n)) {
                     hits.push(format!("src/{rel}:{}: {} (a thread made with no stack size reads RUST_MIN_STACK: {b})", n + 1, line.trim()));
                 }
             }
@@ -931,6 +962,25 @@ fn the_library_reads_the_environment_only_where_the_caller_runs() {
     assert!(hits.is_empty(), "the library reads the environment where a worker can run:\n{}", hits.join("\n"));
     assert!(missing.is_empty(), "a function this rule allows to read the environment is gone, so the rule is stale:\n{}", missing.join("\n"));
     assert!(files.len() >= 20 && texts.iter().any(|(f, t)| f.ends_with("image/fonts.rs") && t.contains("FontEnv")), "the rule read the library's sources");
+    assert!(!names_item("let b = PathBuilder::new();", "Builder::new("));
+    assert!(!names_item("let b = tiny_skia::PathBuilder::new();", "Builder::new("));
+    assert!(names_item("let t = thread::Builder::new()", "Builder::new("));
+    assert!(names_item("let t = Builder::new()", "Builder::new("));
+    assert!(names_item("thread::spawn(move || work())", "thread::spawn("));
+    assert!(!names_item("my_thread::spawn(move || work())", "thread::spawn("));
+    assert!(names_item("load_system_fonts(&mut db)", "load_system_fonts"));
+    assert!(!names_item("load_system_fonts_with(&lookup)", "load_system_fonts"));
+    assert!(!sized("thread::Builder::new().spawn(f)", 0));
+    assert!(sized("thread::Builder::new()\n.stack_size(64 * 1024)\n.spawn(f)", 0));
+    assert!(!sized("thread::Builder::new().spawn_scoped(s, f)", 0));
+    assert!(sized("thread::Builder::new().stack_size(64 * 1024).spawn_scoped(s, f)", 0));
+    assert!(!sized("(PathBuilder::new(), thread::Builder::new().spawn(f))", 0));
+    assert!(sized("(PathBuilder::new(), thread::Builder::new().stack_size(64 * 1024).spawn(f))", 0));
+    assert!(!sized("(thread::Builder::new().stack_size(64 * 1024).spawn(f), Builder::new().spawn(g))", 0));
+    assert!(!sized("(Builder::new(), thread::Builder::new().stack_size(64 * 1024).spawn(g))", 0));
+    assert!(!sized("let a = Builder::new();\nlet b = Builder::new().stack_size(64 * 1024).spawn(g);\na.spawn(f);", 0));
+    assert!(!sized("thread::Builder::new() /* .stack_size(64 * 1024) */ .spawn(f)", 0));
+    assert!(!sized("thread::Builder::new().name(\".stack_size(64)\".into()).spawn(f)", 0));
 }
 
 /// What a job needs of the environment is read by the thread that submits it, before the job can be
