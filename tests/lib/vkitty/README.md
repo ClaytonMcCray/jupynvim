@@ -9,8 +9,8 @@ no Chrome at test time, and it is fast enough to run on every screen test.
 
 The pieces are used by:
 
-- `tests/vkitty_spec.py`: the synthetic spec. No tmux and no nvim, only byte streams the spec builds.
-- `tests/vkitty_screen.sh`: the same model against a real tmux 3.5a (a battery of VT streams) and
+- `tests/spec/vkitty/vkitty_spec.py`: the synthetic spec. No tmux and no nvim, only byte streams the spec builds.
+- `tests/screen/vkitty/vkitty_screen.sh`: the same model against a real tmux 3.5a (a battery of VT streams) and
   against a real notebook session (nvim, the backend, tmux), recorded by the relay.
 - `tests/run_all.sh`: runs both as two sections.
 
@@ -39,12 +39,15 @@ container with those packages (aarch64, 3.12), 390 cases. `python.sh` defines
 
 ```
 PY="$(jnv_vkitty_python)"            # after: source tests/lib/vkitty/python.sh
-"$PY" -I tests/vkitty_spec.py                       # every group
-"$PY" -I tests/vkitty_spec.py --only tokens,vt      # some groups, or group/case names
-"$PY" -I tests/vkitty_spec.py --list
-bash tests/vkitty_screen.sh                         # all screen cases (1 battery, 2 to 4 notebook,
-                                                    # 5 snapshot cursor, 6 writer rule)
-bash tests/vkitty_screen.sh 1                       # the battery only
+"$PY" -I tests/spec/vkitty/vkitty_spec.py                       # every group
+"$PY" -I tests/spec/vkitty/vkitty_spec.py --only tokens,vt      # some groups, or group/case names
+"$PY" -I tests/spec/vkitty/vkitty_spec.py --list
+bash tests/screen/vkitty/vkitty_screen.sh                         # all screen cases (1 battery, 2 to 4 notebook,
+                                                    # 5 snapshot cursor, 6 writer rule, 7 tmux clients,
+                                                    # 8 a link between the relay and nvim)
+bash tests/screen/vkitty/vkitty_screen.sh 1                       # the battery only
+bash tests/screen/outputs/image_screen.sh                         # the 21 image cases of the image pipeline
+bash tests/screen/outputs/image_screen.sh formats lazy narrow     # some of them, by number or name
 ```
 
 Every program of the harness runs under `python -I` and sets `sys.dont_write_bytecode` itself
@@ -76,7 +79,7 @@ fault switches below) and `meta` (checks on the harness's own files).
 | `render.py`, `fonts.py`, `ssim.py` | the renderer, its fonts, the structural similarity score |
 | `grid_tmux.py`, `battery.py` | a tmux `capture-pane` dump as a snapshot and the comparison; the VT streams of the tmux test |
 | `relay.py`, `live.py`, `recording.py`, `replay.py` | the live recorder, its live terminal worker, the recording format, replay |
-| `checks.py` | the checks of the notebook screen cases |
+| `checks.py` | the checks of the notebook screen cases (`grid`, `tiles`, `fit`, `place`, `anim`, `uploads`, `remote`, ...) |
 | `perfclock.py` | samples, counters and verdicts that decide a timing limit on undisturbed measurements |
 | `faults.py` | switches that break one component on purpose |
 
@@ -88,8 +91,9 @@ runs in, and records every byte.
 ```
 relay.py --rec DIR [--size CxR] [--cell 13x33] [--pad 4]
          [--profile ghostty-1.4.0|ghostty-1.3.1|kitty]
-         [--hop auto|tmux|tmux-off|none] [--respond ghostty|none] [--gfx-fifo PATH] [--ctl PATH]
-         [--no-forward] [--media-unlink yes|no] -- CMD ARGS...
+         [--hop auto|tmux|tmux-off|none] [--respond ghostty|ghostty-noxtv|plain|none]
+         [--gfx-fifo PATH] [--ctl PATH] [--no-forward] [--media-unlink yes|no] [--no-shm] [--no-file]
+         [--leftover X,Y] [--xtversion NAME] -- CMD ARGS...
 ```
 
 - Inside a tmux pane, run it as the pane's command: the child's bytes go on to tmux and the
@@ -109,18 +113,47 @@ relay.py --rec DIR [--size CxR] [--cell 13x33] [--pad 4]
 - `--gfx-fifo PATH` makes a second byte channel, for a program that writes its graphics to a file
   or a FIFO of its own (a backend whose tty is that FIFO). It is recorded in `gfx.bin` and never
   forwarded.
-- `--ctl PATH` is a FIFO with lines `mark NAME`, `resize C R`, `reattach` and `quit`. A mark drains what the
+- `--ctl PATH` is a FIFO with lines `mark NAME`, `resize C R`, `cell W H`, `reattach` and `quit`. A mark drains what the
   child and the graphics FIFO have written, waits for the live terminal when there is one, records
   the mark, and then writes `NAME` to `PATH.ack`. A waiter removes `PATH.ack` before each mark: a
   repeated name would otherwise look acknowledged at once. `resize` records the new size, then
-  resizes the pty and signals the child. `reattach` drains and records a reattach: a new outer
+  resizes the pty and signals the child. `cell W H` is a font size change of the terminal: the
+  window keeps its pixel area (the pixel size the child reads now) and the grid becomes
+  floor((pixels - leftover) / cell) columns and rows, at least 1 each, where the leftover is twice
+  `--pad` or `--leftover`. One `resize` event records the grid and the cell (`"cell": [W, H]`),
+  then the pty gets the new grid with the same pixel area and the child gets SIGWINCH. The live
+  terminal and a replay measure the render and every placement in the new cell from the event on
+  (a placement with no columns and rows is sized in cells of the cell at hand, as Ghostty does at
+  render time), and a later `resize C R` has the pixel size of its own grid at the new cell again.
+  A cell that is not two positive numbers is an error event and changes nothing. In tty mode (the
+  relay in a pane) the pane keeps its size and the child sees the new grid until the pane is
+  resized. `reattach` drains and records a reattach: a new outer
   terminal (a tmux client attached from elsewhere) takes the old one's place. The screen text and
   cursor stay, as tmux redraws them for the new client, and the terminal's graphics storage is
   empty on both screens: every image and placement is gone, and a program has to send them again.
   Nothing is sent to the child. Replay and the live terminal both apply it (the `reattach` event),
   so a test can assert that every placeholder cell resolves again only after the images were
   re-uploaded (`missing` before, empty after). `quit` sends SIGTERM to the child.
-- `--respond ghostty` answers the child's queries the way the model does (see "VT queries"). It
+- `--leftover X,Y` sets the pixel size the child reads from its terminal (`TIOCGWINSZ`) to cells
+  times the cell size plus X and Y pixels, where it is twice `--pad` on both axes without it:
+  Ghostty reports the grid and what is left of the window, so a cell is exact only where the
+  division has one answer (`image.lua` `read_cell`).
+- `--respond ghostty` answers the child's queries the way the model does (see "VT queries"),
+  `--respond ghostty-noxtv` the same without the XTVERSION answer (a Kitty terminal behind a link
+  that does not carry it, as under mosh) and `--respond plain` as a terminal with no graphics:
+  DSR and DA1 only, every APC dropped (counted, nothing stored, no `a=q` answer), no XTVERSION
+  and no DA2. The mode is in the start event (`respond`), so a replay answers as the run did.
+  `--xtversion NAME` (1 to 200 printable ASCII characters; a usage error with `--respond none` or
+  `ghostty-noxtv`, which answer no XTVERSION) is the name the terminal answers XTVERSION with,
+  `ESC P > | NAME ESC \`, in place of the profile's own text: with `--respond ghostty` another
+  terminal that draws graphics (`WezTerm 20240203-110809-5046fc22`), with `--respond plain` a
+  terminal with no graphics that names itself (`XTerm(390)`, `iTerm2 3.5.0`), which a plain
+  terminal does not otherwise (it answers no XTVERSION). It is in the start event (`xtversion`).
+  Behind tmux (`--hop tmux`, the relay inside a pane) tmux answers the queries and the modes
+  change nothing, apart from a DSR that comes out of a passthrough body (the terminal answers it,
+  see "VT queries"); a test of a terminal that answers no XTVERSION behind tmux puts
+  `tests/lib/stream/tty_relay.py --drop-xtversion` between the pane and the relay, as
+  `tests/screen/outputs/image_screen.sh` case 18 does. It
   runs the model in a worker process of its own (`live.py`), which the relay feeds with one line
   per event. The bytes stay in the recording's files, so the relay's cost per read does not include
   the emulator. The worker's answers arrive asynchronously, as a real terminal's do, so a `resp`
@@ -132,6 +165,10 @@ relay.py --rec DIR [--size CxR] [--cell 13x33] [--pad 4]
 - The tap reads every file or shared memory object a transmission names, once, and removes it as
   the terminal would (`--media-unlink yes`, the default), so the replay never needs the object
   again: its bytes are in `blobs/`.
+- `--no-shm` makes the terminal one that does not read shared memory (a transmission or a query with
+  `t=s` is answered `EINVAL: invalid data` and its object is left where it is), `--no-file` one that
+  reads no file (`f` and `t` alike): the editor on another machine than its terminal, as over ssh,
+  has both. They are `DirectMedia(refuse=...)` of `media.py`.
 
 A recording is a folder:
 
@@ -140,7 +177,8 @@ tui.bin  gfx.bin (with --gfx-fifo)  blobs/NNNNNN.bin  events.jsonl  live_final.j
 ```
 
 `events.jsonl` has one JSON object per line, in arrival order: `start` (size, cell, pad, profile,
-hop, `live_pid`), `data` (channel, offset, length, time), `resize`, `reattach`, `blob`, `resp`
+hop, `respond`, `xtversion` when given, `live_pid`), `data` (channel, offset, length, time),
+`resize` (columns, rows, and `cell` when a font size change made it), `reattach`, `blob`, `resp`
 (an answer, base64), `mark`, `error` and `end`. The start event is flushed at once, so it is on disk before the child
 runs.
 
@@ -159,6 +197,7 @@ replay.py REC_DIR [--at MARK] [--png OUT] [--report OUT.json] [--crop R0:R1] [--
 replay.py --stream TUI_FILE --size CxR [--gfx GFX_FILE] [same outputs]
 replay.py --capture CAP.ansi --size CxR [--gfx GFX_FILE] [same outputs]
 grid_tmux.py compare --stream FILE --size CxR --capture CAP.ansi [--cursor X,Y] [--hop tmux|tmux-off|none]
+                     [--tmux-libc darwin|glibc]
 battery.py --list | NAME COLS ROWS OUT
 checks.py grid | cuts | case3 | toprow | tiles | fit | stats ...
 ```
@@ -225,7 +264,8 @@ runs whose image or placement is absent, with the reason), `warnings`, `stats` a
   - `cuts` counts escape sequences and strings that an ESC, CAN or SUB cut off before their end.
     `splices` counts escape sequences that arrived inside an unfinished UTF-8 character.
     `tmux.body_other` counts tokens other than APC that came out of passthrough bodies under hop
-    `tmux`. These three diagnose interleaved writers; none changes the screen.
+    `tmux` (a status request, CSI 5 n, is none: the editor wraps the one that follows each segment of a large
+    upload). These three diagnose interleaved writers; none changes the screen.
   - `since_prev_mark` restarts at each mark.
 
 ## Profiles
@@ -338,6 +378,19 @@ The tmux hop is modeled from tmux 3.5a for a full window pane with `allow-passth
   strings and finishes when its last byte arrives, a byte that cannot start or continue a character
   is dropped, and a malformed character prints nothing (`input.c` `input_top_bit_set`, `utf8_open`,
   `utf8_append`). The replacement character rule of the next section applies to hop `none` only.
+- One case depends on the C library of the host that runs tmux, and `Terminal(tmux_libc=...)`
+  (`grid_tmux.py --tmux-libc`) names it. tmux finishes a character at its last byte and keeps it
+  when the C library's `mbtowc` decodes it. glibc accepts the four-byte forms
+  `F4 90..BF 80..BF 80..BF` (U+110000 to U+13FFFF), so tmux on Linux stores the bytes in one cell
+  and writes them out, which the outer terminal shows as four U+FFFD (`darwin` is the default
+  and `glibc` the Linux rule, tokenizer mode `tmux-glibc`); macOS's C library rejects them and
+  tmux prints nothing. Overlong forms and surrogates print nothing under both, and U+10FFFF
+  prints under both (probed on macOS tmux 3.5a, Ubuntu tmux 3.4 and conda-forge tmux 3.5a). The
+  tmux test compares a capture made by this host's tmux, so `grid_tmux.py` defaults to `glibc` on
+  Linux and `darwin` elsewhere. `sys.platform` is `linux` on a musl host too, so a tmux that links
+  musl names its rule with `--tmux-libc`. With `--cursor`, a stream with such a character on the
+  cursor row shows a cursor difference on a glibc host: the model puts the cursor after the four
+  U+FFFD cells, where tmux keeps one cell. The battery row `above_max` carries both texts.
 
 ## VT queries
 
@@ -349,13 +402,26 @@ them. The model follows the hop:
 | `CSI c` (DA1, any parameters) | `ESC [ ? 62;22;52 c` | no answer |
 | `CSI > c` (DA2) | `ESC [ > 1;10;0 c` | no answer |
 | `CSI = c` | no answer | no answer |
-| `CSI 5 n` | `ESC [ 0 n` | no answer |
-| `CSI 6 n` | the cursor position (relative to the top margin in origin mode) | no answer |
+| `CSI 5 n` | `ESC [ 0 n` | no answer; `ESC [ 0 n` when it came out of a passthrough body |
+| `CSI 6 n` | the cursor position (relative to the top margin in origin mode) | no answer; the cursor position when it came out of a passthrough body |
 | `CSI ? 6 n`, `CSI ? 996 n`, a DSR with other than one parameter | no answer | no answer |
 | Kitty graphics query `a=q` | answered | answered when it comes inside a passthrough DCS |
+| `CSI > q`, `CSI > 0 q` (XTVERSION) | `ESC P > \| ghostty 1.4.0 ESC \` (the profile's name; `kitty(0.42.2)` for kitty; `--xtversion NAME`'s name when given) | no answer |
 
-Not answered under either hop: XTVERSION (`CSI > q`), XTGETTCAP (`DCS + q`), DECRQM, the OSC 11
-colour query, the kitty keyboard protocol query, and the colour scheme report (`CSI ? 996 n`).
+A DSR that comes out of a passthrough body (a `DCS tmux;` whose body holds `CSI 5 n` or `CSI 6 n`)
+is the one VT query tmux does not answer itself: tmux 3.5a hands the pane the outer terminal's
+answer to it, so the terminal answers it under hop `tmux` (probed on tmux 3.5a with an outer
+terminal answering every query: the pane read `ESC _ G i=41;OK ESC \` for a wrapped `a=q` and
+`ESC [ 0 n` for a wrapped DSR). A raw query of any kind is tmux's own to answer, and the model
+leaves the answers to a DA1, a DA2 and an XTVERSION inside a body unanswered: the probe saw tmux
+keep them while its own start-up queries were pending, but case 7 of the tmux screen test saw them
+reach the pane once the client was settled, so a program that asks wrapped may or may not get an
+answer there. With `--hop tmux-off` the body is dropped and nothing is answered.
+
+Not answered under either hop: XTGETTCAP (`DCS + q`), DECRQM, the OSC 11 colour query, the kitty
+keyboard protocol query, and the colour scheme report (`CSI ? 996 n`). Without a hop through tmux the
+XTVERSION answer is Ghostty's; a terminal that answers none (`--respond ghostty-noxtv`, `plain`)
+is `Terminal(answers=...)` (`vt.ANSWERS`).
 Answers are delivered to the child as the model produces them. A real tmux passes the answers it
 receives through its key parser and encodes them again; the two are the same while `extended-keys`
 is off.
@@ -439,9 +505,62 @@ An image is sampled bilinearly in linear light, because Ghostty's image textures
   Unicode, on Linux to DejaVu Sans Mono, Noto Sans CJK SC and Noto Color Emoji. A code point
   nothing carries draws nothing and warns.
 
+## The remote matrix
+
+The cases of the remote matrix (the editor locally, in tmux, over ssh, under mosh) read what the
+editor sent its terminal with `checks.py remote`, and run the editor behind a link or under a tmux
+client with the helpers of `tests/lib/screen/vk_screen.sh`.
+
+`checks.py remote REC [OPTIONS]` reads the editor's stream (`tui.bin`) the way tmux does: a command
+inside a `DCS tmux;` body is read too and is called wrapped, a raw APC is not, whatever hop the
+recording had. `--since MARK` and `--until MARK` cut the stream at marks (a mark used more than
+once means its last occurrence; a mark the recording lacks, or `--until` before `--since`, is a
+usage error), and it prints one line about what is left, then one line per check. A check that
+needs something to look at (a transmission, a placeholder, a graphics command) fails when there is
+none. Exit status 0 passes, 1 fails, 2 is a usage or input error.
+
+| Option | The check |
+|---|---|
+| `--queries LIST` | the first graphics commands are the medium questions, `a=q` with these `t=` in this order (`s` shared memory, `t` file, `d` direct, `f` persistent file; the list is `s,t,d` for the three questions), all in one write (one `data` event of the recording), with nothing among them but an XTVERSION request. Deletes before the first question are allowed (the editor clears the terminal's images when it starts). `none`: there is no graphics command at all (text mode wrote nothing). A transmission before the questions, the wrong order, two writes, text, a status request or a delete among them fail |
+| `--medium s\|t\|d\|none` | every transmission (`a=t`, `a=T`, `a=f`) uses that medium, and there is one; `none`: there is no transmission |
+| `--no-graphics-after-queries` | no `a=t`, `a=T`, `a=f`, `a=p`, `a=d` or chunk after the questions (the first commands `--queries` lists, else the questions the stream begins with, after its leading deletes); a later question, such as an animation's fence, is allowed |
+| `--resolve MARK` | every placeholder cell on the screen at MARK names an image the terminal holds and a placement that draws it (the report's `missing` is empty), there is at least one, and every `a=p U=1` in the selection names an image transmitted before it to this terminal: a reattach forgets what was transmitted before it |
+| `--image-bytes-max N` | the payload bytes of every transmission command and chunk add up to at most N (`0`: nothing is transmitted, as in a scroll, a fold or a split) |
+| `--uploaded-ids A,B` | the images transmitted (`a=t`, `a=T`) are exactly these ids, each once (an empty list or `none`: no image) |
+| `--order-first A,B` | the first transmissions are these ids, in this order |
+| `--pace-after-each` | prints each direct transmission's segments, the chunks between two status requests (`ESC [ 5 n`, raw or inside a `DCS tmux;`), with their sizes in bytes (from the first byte of a segment's first chunk to the last byte of its last chunk), and fails when a transmission is not followed by a status request before the next transmission or the end of the selection; there must be a direct transmission. `--segment-max N` also fails a segment of more than N bytes |
+| `--no-gfx-between-chunks` | no graphics command with an action (a question, a transmission, a placement, a delete, a frame) between the first and the last chunk of a chunked transmission; status requests, XTVERSION and text are not graphics commands |
+| `--wrapped all\|none` | every graphics command of the stream is inside a `DCS tmux;` (all), or none is (none); there must be one. `--stream FILE` reads a raw pane stream (what `vk_pane_log` writes) instead of REC |
+
+The helpers of `vk_screen.sh` (the full text is at the top of that file):
+
+- `VK_LINK` is a command `vk_launch` puts between the relay and nvim (`relay -- $VK_LINK env ...
+  nvim`), so the relay, which is the terminal, sits beyond a slow link, such as
+  `tests/lib/stream/tty_relay.py --out-rate 512 --answer-delay-ms 10 --`. `VK_OUTER` is the other
+  side: it wraps the relay.
+- `vk_pane_log NAME` pipes the raw output of the editor's pane (`tmux pipe-pane -O`) into
+  `$WORK/pane_NAME.log`: what the program wrote to its pane, which `checks.py remote --wrapped all
+  --stream` reads. Start it before the program draws.
+- `vk_client NAME` attaches a tmux client of the run's session `$S` whose terminal is a relay. The
+  relay runs in a pane of a second private tmux server (the run's socket name with `-term`, listed
+  in the run's `tmux-sockets` and stopped with the run), with hop `none`, `--respond ghostty`,
+  `--no-forward` (the pane's own tmux would answer the client's queries as well) and `TMUX`
+  unset, and its child is `tmux -T RGB -L <the run's server> attach -t =$S`. It records
+  `$WORK/rec_NAME` (what the client wrote to its terminal, with tmux's passthrough unwrapped) and
+  listens on `$WORK/ctl_NAME`, so `vk_mark`, `vk_snap` and the checks take NAME as they do for
+  `vk_launch`. `VK_CLIENT_ARGS` is added to the relay's arguments (`--profile kitty`,
+  `--leftover`, `--xtversion`, `--no-shm`), `VK_CLIENT_LINK` is a command put between the relay and
+  the tmux client (a link, as `VK_LINK` is for nvim), `VK_COLS` and `VK_ROWS` give the terminal's
+  size and `VK_CLIENT_CAP` the seconds after which the relay is stopped (900 by default). It returns
+  when the client is attached and tmux has the terminal's XTVERSION answer (`#{client_termtype}`).
+- `vk_client_quit NAME` is `detach-client` for that client: its relay ends with its child, the
+  recording of NAME is finished and the terminal's session is gone.
+
+Cases 7 and 8 of `tests/screen/vkitty/vkitty_screen.sh` run these on a real notebook.
+
 ## The tmux differential test
 
-`battery.py` has named byte streams. For each one `tests/vkitty_screen.sh` runs a tmux 3.5a pane
+`battery.py` has named byte streams. For each one `tests/screen/vkitty/vkitty_screen.sh` runs a tmux 3.5a pane
 (80 x 24, raw mode), writes the stream, and compares the pane's `capture-pane` dump and cursor
 with the model: text, width, every style key, cursor. Every stream starts from a clear screen and
 ends with a cursor move to a known cell. A case that tmux and Ghostty draw differently is left out of
@@ -503,8 +622,8 @@ machine decides every limit.
 | Relay throughput, 20 MB of APC data | 1 s with `--respond none`, 2 s with `--respond ghostty` |
 | Render 160 x 50 at 2x with two images | 300 ms warm, 1 s cold |
 | One 624 x 528 image composite | 30 ms |
-| `tests/vkitty_spec.py` | 45 s of case time (measured 41 to 45 s at load averages of 6 to 30; 25 s before the relay and `g140` cases of the last rounds) |
-| `tests/vkitty_screen.sh` | 120 s (measured 50 s at load 10) |
+| `tests/spec/vkitty/vkitty_spec.py` | 45 s of case time (measured 41 to 45 s at load averages of 6 to 30; 25 s before the relay and `g140` cases of the last rounds) |
+| `tests/screen/vkitty/vkitty_screen.sh` | 120 s (measured 50 s at load 10) |
 
 ## Regenerating data
 
@@ -641,12 +760,13 @@ Renderer
 
 - Glyph rasterization is FreeType, not CoreText.
 - The box drawing sprites that fall back to the font glyph (above).
-- The cell size is fixed at 13 x 33 pixels, the size the renderer was calibrated at: the renderer
-  refuses any other, and a recording has no event for a cell size change (a font size change, a
-  window moved to a display of another scale). A remote test that must prove the re-upload after
-  such a change cannot do it with this harness; it needs a renderer with metrics for the new size
-  and a `cellsize` event of the recording, both unbuilt. A reattach (a new outer terminal with
-  empty graphics storage) is expressible: the `reattach` ctl line and event.
+- The renderer was calibrated at 13 x 33 pixel cells. After a font size change (the relay's ctl
+  `cell W H`, a resize event that carries a cell) it measures the grid, the backgrounds, the
+  cursor and the images in the new cell, so `checks.py place` and the other checks that read
+  pixels of an image work at the new cell; the text keeps the glyphs at the font's own size at the
+  top of the larger or smaller cell, which no reference covers, so a test does not compare the text
+  of such a screen. A window moved to a display of another scale is the same event. A reattach (a
+  new outer terminal with empty graphics storage) is the `reattach` ctl line and event.
 - Fonts: the primary faces are the bundled Iosevka subsets. A code point outside them is drawn
   with the first fallback face of the host that carries it: on macOS Menlo, Apple Symbols, Apple
   Color Emoji and Arial Unicode, on Linux what fontconfig answers for DejaVu Sans Mono, Noto Sans

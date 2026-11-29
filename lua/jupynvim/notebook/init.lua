@@ -6,7 +6,7 @@
 --   • for each cell: line ranges in buffer, extmark ids for header/footer/outputs
 --
 -- The buffer text is the concatenation of cell sources separated by single
--- "marker" lines (CELL_SEP). Cell ids are NOT stored in the buffer text — we
+-- "marker" lines (CELL_SEP). Cell ids are NOT stored in the buffer text; we
 -- recover them by walking marker positions in order against our `cells` list.
 
 local HtmlTable = require("jupynvim.notebook.html_table")
@@ -16,6 +16,11 @@ local M = {}
 -- The widget mirror (notebook/widgets.lua). That module requires this one only
 -- when it is called, so this require at load time is safe.
 local Widgets = require("jupynvim.notebook.widgets")
+-- The image types an output can carry, and what holds them (notebook/image.lua).
+local Image = require("jupynvim.notebook.image")
+
+-- The rows of an output's text and their colors (notebook/outtext.lua).
+local OT = require("jupynvim.notebook.outtext")
 
 -- Cell table -> buffer of its notebook. A buffer number, not the notebook:
 -- LuaJIT's weak keys do not let go of a key that a value refers to, so a
@@ -52,27 +57,6 @@ local function _as_str(v)
   if type(v) == "table" then return table.concat(v, "") end
   if type(v) == "string" then return v end
   return ""
-end
-
-local function _strip_ansi(s)
-  s = s:gsub("\27%[[?]?[%d;]*[a-zA-Z]", "")
-  s = s:gsub("\27%][^\27]*\27\\", "")
-  s = s:gsub("\27.", "")
-  return s
-end
-
-local function _process_cr(s)
-  s = s:gsub("\r\n", "\n")
-  local out = {}
-  for chunk in (s .. "\n"):gmatch("([^\n]*)\n") do
-    local segments = {}
-    for seg in (chunk .. "\r"):gmatch("([^\r]*)\r") do
-      table.insert(segments, seg)
-    end
-    table.insert(out, segments[#segments] or "")
-  end
-  if out[#out] == "" then table.remove(out) end
-  return table.concat(out, "\n")
 end
 
 -- Rendered-output cap. A single `!tree` of a dataset directory can store 24k
@@ -112,17 +96,25 @@ local _ol_cache = setmetatable({}, { __mode = "k" })
 -- length.
 local function _out_key(cell)
   -- _widget_rev moves when a widget the cell shows changes (widgets.lua)
-  local p = { "w" .. (cell._widget_rev or 0), M.max_output_lines, cell._output_limit or 0,
+  -- OT.gen() goes up when the library's builder becomes usable: the rows are the same
+  -- but their records are new, so the memo must be too
+  local p = { "g" .. OT.gen() .. "w" .. (cell._widget_rev or 0), M.max_output_lines, cell._output_limit or 0,
               cell._output_expanded and 1 or 0, cell._output_hidden and 1 or 0 }
   for _, o in ipairs(cell.outputs or {}) do
     local t, d = o.text, o.data
     p[#p + 1] = (o.output_type or "?") .. (o._rev or "")
-    p[#p + 1] = (type(t) == "string" and #t) or (type(t) == "table" and #t) or 0
+    -- a stream's key is the length of its store when it has one (OT.text_key): the count of
+    -- chunks of a list does not move when the store joins them
+    if o.output_type == "stream" then
+      p[#p + 1] = OT.text_key(o)
+    else
+      p[#p + 1] = (type(t) == "string" and #t) or (type(t) == "table" and #t) or 0
+    end
     if d then
       local tp, th = d["text/plain"], d["text/html"]
       p[#p + 1] = (type(tp) == "string" and #tp) or (type(tp) == "table" and #tp) or 0
       p[#p + 1] = (type(th) == "string" and #th) or (type(th) == "table" and #th) or 0
-      p[#p + 1] = (d["image/png"] or d["image/gif"] or d["image/jpeg"]) and 1 or 0
+      p[#p + 1] = Image.first_image(d) and 1 or 0
     end
     if o.traceback then p[#p + 1] = "t" .. #o.traceback end
   end
@@ -157,7 +149,7 @@ end
 local function result_text(o)
   local data = o.data or {}
   local text = _as_str(data["text/plain"])
-  if (data["image/png"] or data["image/gif"] or data["image/jpeg"])
+  if Image.first_image(data)
       and (text == "" or text:match("^<[Ff]igure ")
            or text:match("^<[%w._]+ object>$")
            or text:match("^<[%w._]+ object at 0x[%x]+>$")) then
@@ -175,8 +167,10 @@ local function result_text(o)
   return text
 end
 M._result_text = result_text
-M._strip_ansi = _strip_ansi
-M._process_cr = _process_cr
+-- The rows of a text, joined: the Lua builder's, for code with no output to hang a record
+-- on. The cell builder and the widget views read records and never call this.
+M._strip_ansi = function(s) return table.concat(OT.rows(s), "\n") end
+M._out_key = _out_key
 
 -- A row of output text that holds a data URI shows a marker in its place: base64 in
 -- the buffer lags the editor even off screen. Returns the row and
@@ -200,71 +194,145 @@ function M._more_after(outputs, i)
     if type(o) ~= "table" then
       t = ""
     elseif o.output_type == "stream" then
-      t = _as_str(o.text)
+      -- from the record of its text when that says (OT.stream_shows_text): its whole text is
+      -- never joined for it
+      if OT.stream_shows_text(o) then return true end
+      t = ""
     elseif o.output_type == "execute_result" or o.output_type == "display_data" then
       t = result_text(o)
     elseif o.output_type == "error" then
-      t = _as_str(o.ename) .. _as_str(o.evalue) .. table.concat(vim.tbl_map(_as_str, o.traceback or {}))
+      -- the texts its rows show (build): the message unless it is ": ", then the
+      -- traceback entries joined by line feeds, so each entry is rows of its own
+      local msg = _as_str(o.ename) .. ": " .. _as_str(o.evalue)
+      if msg ~= ": " and not OT.is_blank(msg) then return true end
+      if type(o.traceback) == "table" then
+        for _, e in ipairs(o.traceback) do
+          if not OT.is_blank(_as_str(e)) then return true end
+        end
+      end
     end
-    if t:find("%S") and (not t:find("\27", 1, true) or _strip_ansi(t):find("%S")) then return true end
+    if not OT.is_blank(t) then return true end
   end
   return false
 end
 
--- The rows a stream's text shows under a cap, through _process_cr and _strip_ansi, with
--- no indent. cap is nil (every line shows) or { head, tail, fit }: a stream longer than
--- fit shows its first head rows, a marker row and its last tail rows. Returns the rows,
--- the index of the marker row (nil when nothing is cut) and the lines it hides. more()
--- tells whether a later output shows text (_more_after). The text is split first and
--- only the rows that show are processed: _process_cr and _strip_ansi walk the whole
--- string, which cost 17 ms of 23 ms on a 420 KB stream. Neither changes the line count.
--- A cell's stream and an Output widget's text both take this cut.
-function M._stream_rows(text, cap, more)
-  local function whole()
-    return vim.split(_strip_ansi(_process_cr(text)), "\n", { plain = true })
+-- The text params of a record for a capped output: a record built for a cell that shows
+-- the first `head` lines and the last `tail` has only the rows the cell can show (the
+-- first fit + 1 rows and the last OUTPUT_TAIL), and the library parses nothing else.
+-- A full build, or an output with no cap, asks for every row (nil).
+function M._text_params(cap_rows, full)
+  if cap_rows and not full then return cap_rows.fit + 1, cap_rows.tail end
+  return nil, nil
+end
+
+-- Test seam: rows added to the tail a result's or error's window asks for, to make a
+-- window too short for the cut (the build then runs again with full records).
+M._window_tail_delta = 0
+M._stats = { full_rebuilds = 0 }
+
+-- The params for the record of a result or an error. A stream is read by _stream_rows.
+local function doc_params(cap_rows, full)
+  local head, tail = M._text_params(cap_rows, full)
+  if head then tail = math.max(0, tail + M._window_tail_delta) end
+  return head, tail
+end
+
+-- A hidden row of a window record in a build's lines. A real line always starts with
+-- the two-space indent (or is the data URI marker, which does too), so no real line is
+-- "\0"; the cell-wide cut drops these lines (see build), and one that survives it makes
+-- the build run again with full records.
+local PLACE = "\0"
+
+-- The rows a stream's text shows under a cap, with no indent, and where their colors
+-- are. cap is nil (every row shows) or { head, tail, fit }: a stream longer than fit
+-- shows its first head rows, a marker row and its last tail rows. Returns the rows, the
+-- index of the marker row (nil when nothing is cut), the lines it hides, and refs:
+-- refs[k] = { rec = record, i = row of the record } for each row that is text (the
+-- marker has none). more() tells whether a later output shows text (_more_after). The
+-- rows come from the record of the text (outtext.lua): the cap decides which rows the
+-- record builds, so a text of millions of rows costs the rows that show. o is the
+-- output table the record is kept with (nil: a record nobody keeps). A cell's stream and
+-- an Output widget's text both take this cut. When o is a stream output its text is the
+-- output's own (text may be nil): the record is a window over its store and no part of the
+-- text is joined or read but the rows that show (OT.get_stream); for any other o the text
+-- is the argument.
+function M._stream_rows(text, cap, more, o)
+  local head, tail = M._text_params(cap, false)
+  local own = type(o) == "table" and o.output_type == "stream"
+  local rec, last_byte
+  if own then
+    rec = OT.get_stream(o, head, tail)
+    last_byte = OT.last_byte(o)
+  else
+    rec = OT.get(o, "s", text, head, tail)
+    last_byte = text:byte(-1)
   end
-  if not cap then return whole(), nil, 0 end
-  local head, tail, fit = cap.head, cap.tail, cap.fit
-  local raw = vim.split(text, "\n", { plain = true })
-  local function row_text(i) return _strip_ansi(_process_cr((raw[i]:gsub("\r$", "")))) end
   -- The newline that ends the last line starts no line of its own. Counted as one, a
   -- 1000-line print read "1001 total", took a row of the tail and hid one line more
   -- than it said.
-  if #raw > 1 and raw[#raw] == "" then raw[#raw] = nil end
-  if #raw > fit and not more() then
-    while #raw > 0 and row_text(#raw) == "" do raw[#raw] = nil end
+  local n0 = rec:n()
+  if n0 > 1 and last_byte == 10 then n0 = n0 - 1 end
+  local function all()
+    local rows, refs = {}, {}
+    for i = 1, n0 do
+      rows[i] = rec:row(i)
+      refs[i] = { rec = rec, i = i }
+    end
+    return rows, nil, 0, refs
   end
-  if #raw <= fit then return whole(), nil, 0 end
-  local rows = {}
-  for i = 1, head do rows[#rows + 1] = row_text(i) end
-  local hidden = #raw - head - tail
-  rows[#rows + 1] = trunc_text(hidden, #raw)
+  if not cap then return all() end
+  local fit = cap.fit
+  local n = n0
+  -- Blank rows at the very end are dropped when nothing after this output shows
+  -- text, so they do not count toward the cut.
+  if n > fit and not more() then n = math.min(n, rec:last()) end
+  if n <= fit then return all() end
+  local rows, refs = {}, {}
+  for i = 1, cap.head do
+    rows[i] = rec:row(i)
+    refs[i] = { rec = rec, i = i }
+  end
+  local hidden = n - cap.head - cap.tail
+  rows[#rows + 1] = trunc_text(hidden, n)
   local mark = #rows
-  for i = #raw - tail + 1, #raw do rows[#rows + 1] = row_text(i) end
-  return rows, mark, hidden
+  for i = n - cap.tail + 1, n do
+    rows[#rows + 1] = rec:row(i)
+    refs[#rows] = { rec = rec, i = i }
+  end
+  return rows, mark, hidden, refs
+end
+
+-- How a cell's outputs are cut: nil (every line shows) or { head, tail, fit }.
+local function cap_of(cell, expanded)
+  local cap = not expanded and (cell._output_limit or M.max_output_lines) or nil
+  if cap and cap > 0 then
+    local head = math.floor(cap)
+    local tail = M.OUTPUT_TAIL
+    return { head = head, tail = tail, fit = head + tail + 1 } -- past fit a cut hides 2 lines or more, never 1
+  end
+  return nil
 end
 
 -- The rows a cell's outputs show, which of them are markers, whether the cap
--- cut any lines, and how many lines the outputs have in all. `expanded`
--- shows every line.
-local function build(cell, expanded)
+-- cut any lines, how many lines the outputs have in all, the bar spans of widget views
+-- and the colors: row -> list of { scol, ecol, ref } (ref = { rec, i }: the record of the
+-- text and its row; the record's span at byte b of its row is at column scol + b, up to
+-- ecol). `expanded` shows every line. `full` makes results and errors take full records
+-- instead of windows (a build never needs it; see PLACE).
+local function build(cell, expanded, full)
   -- what this cell depended on is recorded again by the walk below
   Widgets.begin(cell)
-  local cap = not expanded and (cell._output_limit or M.max_output_lines) or nil
+  local cap_rows = cap_of(cell, expanded)
   local head, tail, fit
-  if cap and cap > 0 then
-    head = math.floor(cap)
-    tail = M.OUTPUT_TAIL
-    fit = head + tail + 1   -- past this a cut hides 2 lines or more, never 1
-  end
+  if cap_rows then head, tail, fit = cap_rows.head, cap_rows.tail, cap_rows.fit end
 
-  -- the cap as the stream and view rows take it (nil: every line shows)
-  local cap_rows = fit and { head = head, tail = tail, fit = fit } or nil
   local outputs = cell.outputs or {}
   local lines = {}
   local hides = {}   -- row of a stream's marker -> the lines it hides
   -- row -> the bar spans of a widget view on that row, { scol, ecol, hl }
   local spans = {}
+  -- row -> the colors of the row, { scol, ecol, ref }
+  local ansi = {}
   local function more_after(i) return M._more_after(outputs, i) end
   -- A row of text as the cell shows it: a data URI is a marker, not its bytes. Returns
   -- the row and whether it is that marker.
@@ -272,28 +340,52 @@ local function build(cell, expanded)
     local row, marker = M._text_row(l)
     return "  " .. row, marker
   end
-  local function add_text(text)
-    for _, l in ipairs(vim.split(text, "\n", { plain = true })) do
-      table.insert(lines, (text_row(l)))
-    end
+  -- A row of a record as a line of the cell, with its colors
+  local function add_row(row, ref)
+    local l, marker = text_row(row)
+    lines[#lines + 1] = l
+    if ref and not marker and #row > 0 then ansi[#lines] = { { 2, 2 + #row, ref } } end
   end
-  -- A stream is cut to the rows the cap shows before any text pass (_stream_rows):
-  -- the same cut an Output widget's text gets (widgets.lua output_block).
-  local function add_stream(text, at)
-    local rows, mark, hidden = M._stream_rows(text, cap_rows, function() return more_after(at) end)
+  -- A stream is cut to the rows the cap shows (_stream_rows): the same cut an Output
+  -- widget's text gets (widgets.lua output_block).
+  local function add_stream(o, at)
+    local rows, mark, hidden, refs = M._stream_rows(nil, cap_rows, function() return more_after(at) end, o)
     for k, row in ipairs(rows) do
       if k == mark then
         table.insert(lines, "  " .. row)
         hides[#lines] = hidden
       else
-        add_text(row)
+        add_row(row, refs[k])
+      end
+    end
+  end
+  -- A result's or an error's text, row by row from its record. A capped record has no
+  -- row between its first rows and its last: those lines are PLACE, which stands for
+  -- them until the cut below drops them.
+  local function add_doc(o, slot, text)
+    local rec = OT.get(o, slot, text, doc_params(cap_rows, full))
+    local n = rec:n()
+    local i = 1
+    while i <= n do
+      if rec:has(i) then
+        add_row(rec:row(i), { rec = rec, i = i })
+        i = i + 1
+      else
+        -- has() is false on one run of rows and true after it: find where the run ends
+        local lo, hi = i, n + 1
+        while hi - lo > 1 do
+          local mid = math.floor((lo + hi) / 2)
+          if rec:has(mid) then hi = mid else lo = mid end
+        end
+        for _ = i, hi - 1 do lines[#lines + 1] = PLACE end
+        i = hi
       end
     end
   end
 
   for i, o in ipairs(outputs) do
     if o.output_type == "stream" then
-      add_stream(_as_str(o.text), i)
+      add_stream(o, i)
     elseif o.output_type == "execute_result" or o.output_type == "display_data" then
       -- A widget view makes the cell depend on the widget. view_block gives
       -- the block the view draws, or nil, and then the text shows as before.
@@ -318,27 +410,38 @@ local function build(cell, expanded)
         for _, sp in ipairs(block.spans) do
           if not replaced[sp[1]] then
             local row = base + sp[1]
-            spans[row] = spans[row] or {}
-            table.insert(spans[row], { sp[2] + 2, sp[3] + 2, sp[4] })
+            if type(sp[4]) == "table" then
+              -- the colors of a text row of an Output widget: a record and its row
+              ansi[row] = ansi[row] or {}
+              table.insert(ansi[row], { sp[2] + 2, sp[3] + 2, sp[4] })
+            else
+              spans[row] = spans[row] or {}
+              table.insert(spans[row], { sp[2] + 2, sp[3] + 2, sp[4] })
+            end
           end
         end
         -- the cut markers of the block (a stream the cap cut), at their rows
         for row, k in pairs(block.hides or {}) do hides[base + row] = k end
       else
         local text = result_text(o)
-        if text ~= "" then add_text(text) end
+        if text ~= "" then add_doc(o, "r", text) end
       end
     elseif o.output_type == "error" then
       local msg = _as_str(o.ename) .. ": " .. _as_str(o.evalue)
-      if msg ~= ": " then add_text(msg) end
-      for _, tb in ipairs(o.traceback or {}) do
-        add_text(_strip_ansi(_as_str(tb)))
+      if msg ~= ": " then add_doc(o, "m", msg) end
+      -- the entries are one text, so a color that an entry leaves on goes on into the next
+      local tb = type(o.traceback) == "table" and o.traceback or {}
+      if #tb > 0 then
+        local entries = {}
+        for k, e in ipairs(tb) do entries[k] = _as_str(e) end
+        add_doc(o, "t", table.concat(entries, "\n"))
       end
     end
   end
   Widgets.settle(cell)
   while lines[#lines] == "  " or lines[#lines] == "" do table.remove(lines) end
   for row in pairs(spans) do if row > #lines then spans[row] = nil end end
+  for row in pairs(ansi) do if row > #lines then ansi[row] = nil end end
 
   -- How many lines rows a..b stand for. A row is one line, and a stream's
   -- marker is every line it hides. Counted as rows, a marker that hid most
@@ -368,15 +471,37 @@ local function build(cell, expanded)
     for row in pairs(hides) do
       if row > #lines - tail then kept[row - drop] = true end
     end
-    -- the spans of the shown head and tail move as the marks do
-    local moved = {}
+    -- the spans and the colors of the shown head and tail move as the marks do
+    local moved, moved_ansi = {}, {}
     for row, list in pairs(spans) do
       if row <= head then moved[row] = list
       elseif row > #lines - tail then moved[row - drop] = list end
     end
-    lines, marks, spans = shown, kept, moved
+    for row, list in pairs(ansi) do
+      if row <= head then moved_ansi[row] = list
+      elseif row > #lines - tail then moved_ansi[row - drop] = list end
+    end
+    lines, marks, spans, ansi = shown, kept, moved, moved_ansi
   end
-  return lines, marks, next(marks) ~= nil, total, spans
+
+  -- A hidden row of a window record that the cut did not drop would show as "\0". The
+  -- rows a window hides lie between its first and last rows, which the cell-wide cut
+  -- drops too, so this does not happen; if it ever did, the build runs again with full
+  -- records (always right, slower) instead of showing it.
+  if fit and not full then
+    for _, l in ipairs(lines) do
+      if l == PLACE then
+        M._stats.full_rebuilds = M._stats.full_rebuilds + 1
+        return build(cell, expanded, true)
+      end
+    end
+  end
+  return lines, marks, next(marks) ~= nil, total, spans, ansi
+end
+
+-- Tests: the build with full records for results and errors.
+function M._build_full(cell)
+  return build(cell, false, true)
 end
 
 -- A hidden output shows one line in its place saying what it holds, or
@@ -386,7 +511,7 @@ local function stand_in(cell)
   local imgs = 0
   for _, o in ipairs(cell.outputs or {}) do
     local d = (o.output_type == "execute_result" or o.output_type == "display_data") and o.data
-    if d and (d["image/png"] or d["image/gif"] or d["image/jpeg"]) then imgs = imgs + 1 end
+    if d and Image.first_image(d) then imgs = imgs + 1 end
   end
   local what = {}
   if imgs > 0 then what[#what + 1] = imgs .. (imgs == 1 and " image" or " images") end
@@ -407,9 +532,10 @@ local function cached(cell)
     e.lines = stand_in(cell)
     e.marks = #e.lines > 0 and { [1] = "hidden" } or {}
     e.spans = {}
+    e.ansi = {}
   else
     local marks
-    e.lines, marks, e.cut, _, e.spans = build(cell, cell._output_expanded)
+    e.lines, marks, e.cut, _, e.spans, e.ansi = build(cell, cell._output_expanded)
     e.marks = {}
     for row in pairs(marks) do e.marks[row] = "cut" end
   end
@@ -424,6 +550,104 @@ end
 -- The bar spans of the rows of output_lines(cell): row -> list of { scol, ecol, hl }.
 function M.output_spans(cell)
   return cached(cell).spans
+end
+
+-- The colors of the text of an entry's row k, resolved: a list of { scol, ecol, groups }
+-- (columns of the buffer line, ecol exclusive; groups: the highlight group names of
+-- ansi.lua), or nil. Only what the records the entry refers to have built by now: a
+-- record whose job is still running has none yet.
+function M._resolve(entry, k)
+  local list = entry.ansi and entry.ansi[k]
+  if not list then return nil end
+  local out
+  for _, a in ipairs(list) do
+    local ref = a[3]
+    local sp = ref.rec:spans(ref.i)
+    if sp then
+      local scol, ecol = a[1], a[2]
+      for _, s in ipairs(sp) do
+        local c0, c1 = scol + s[1], scol + s[2]
+        if c1 > ecol then c1 = ecol end
+        if c0 < c1 then
+          out = out or {}
+          out[#out + 1] = { c0, c1, s[3] }
+        end
+      end
+    end
+  end
+  return out
+end
+-- The decoration provider calls it for each row it draws, in the interpreter as the
+-- provider runs (see ansi.lua _provider_fns).
+if type(jit) == "table" and type(jit.off) == "function" then pcall(jit.off, M._resolve) end
+
+-- The colors of the rows of output_lines(cell): row -> M._resolve of it.
+function M.output_ansi(cell)
+  local e = cached(cell)
+  local out = {}
+  for row in pairs(e.ansi) do
+    local r = M._resolve(e, row)
+    if r then out[row] = r end
+  end
+  return out
+end
+
+-- The memo entry of the cell if it is still the cell's current one, else nil. Never
+-- builds.
+function M._peek(cell)
+  local hit = _ol_cache[cell]
+  if hit and hit.outputs == cell.outputs and hit.key == _out_key(cell) then return hit end
+  return nil
+end
+
+-- Called after a write of the cell's output region: the entry whose lines the region
+-- holds. Until the next write the buffer shows these rows, whatever the model says.
+function M._shown_set(cell)
+  cell._shown = M._peek(cell)
+end
+
+-- The entries whose rows may be in the buffer, the ones the last write left first and
+-- the newest memo after them: { cell._shown, M._peek(cell) } without nils or repeats.
+function M.paint_entries(cell)
+  local shown, peek = cell._shown, M._peek(cell)
+  if shown and peek and shown ~= peek then return { shown, peek } end
+  if shown then return { shown } end
+  if peek then return { peek } end
+  return {}
+end
+
+-- Ask for the records of a cell's outputs now, before the debounced sync builds them
+-- (the pool starts at once, and its docs are there when the rows are read). The same
+-- params as the build's, so the build finds the records.
+function M.prefetch(cell)
+  if type(cell) ~= "table" or type(cell.outputs) ~= "table" then return end
+  -- a hidden output still counts its lines with a build that is not expanded
+  local cap_rows = cap_of(cell, cell._output_expanded and not cell._output_hidden)
+  local sh, st = M._text_params(cap_rows, false)
+  local dh, dt = doc_params(cap_rows, false)
+  for _, o in ipairs(cell.outputs) do
+    if type(o) == "table" then
+      local kind = o.output_type
+      if kind == "stream" then
+        OT.get_stream(o, sh, st)
+      elseif kind == "execute_result" or kind == "display_data" then
+        -- a widget view shows its block, not the text
+        if not (type(o.data) == "table" and o.data[Widgets.VIEW_MIME]) then
+          local text = result_text(o)
+          if text ~= "" then OT.prefetch(o, "r", text, dh, dt) end
+        end
+      elseif kind == "error" then
+        local msg = _as_str(o.ename) .. ": " .. _as_str(o.evalue)
+        if msg ~= ": " then OT.prefetch(o, "m", msg, dh, dt) end
+        local tb = type(o.traceback) == "table" and o.traceback or {}
+        if #tb > 0 then
+          local entries = {}
+          for k, e in ipairs(tb) do entries[k] = _as_str(e) end
+          OT.prefetch(o, "t", table.concat(entries, "\n"), dh, dt)
+        end
+      end
+    end
+  end
 end
 
 -- The rows of output_lines(cell) that stand for something not shown, as
@@ -479,15 +703,134 @@ function M.saved_duration_ns(meta)
   return (b - a) * 1e9
 end
 
--- Clean base64 image data once, when an output enters the model, so render
--- (which runs per keystroke) never rescans or rejoins it. The backend keeps
--- its own copy of every output for saving, so the .ipynb is untouched.
-local B64_IMAGE = { "image/png", "image/jpeg", "image/gif" }
+-- ── the language label at the right end of a code cell's bottom border ──
+-- VS Code shows the language of the notebook's kernel there (Julia, R, Python,
+-- C++), by the names its language service uses. The label is, in order: the
+-- language of the kernel that started (its reply to start_kernel), the language
+-- the notebook file names, and Python for a notebook that names none.
+
+-- lower-case language name -> the name VS Code shows
+M.LANG_NAMES = {
+  python = "Python", ipython = "Python", julia = "Julia", r = "R", javascript = "JavaScript", node = "JavaScript",
+  nodejs = "JavaScript", typescript = "TypeScript", ["c++"] = "C++", cpp = "C++", c = "C", ["c#"] = "C#",
+  csharp = "C#", ["f#"] = "F#", fsharp = "F#", bash = "Shell Script", sh = "Shell Script", zsh = "Shell Script",
+  shell = "Shell Script", powershell = "PowerShell", pwsh = "PowerShell", scala = "Scala", java = "Java",
+  kotlin = "Kotlin", go = "Go", rust = "Rust", ruby = "Ruby", haskell = "Haskell", ocaml = "OCaml", sql = "SQL",
+  matlab = "MATLAB", octave = "Octave", lua = "Lua", perl = "Perl", php = "PHP", swift = "Swift", sas = "SAS",
+  stata = "Stata", wolfram = "Wolfram Language", mathematica = "Wolfram Language", sage = "SageMath",
+  sagemath = "SageMath", markdown = "Markdown", qsharp = "Q#", ["q#"] = "Q#", elixir = "Elixir",
+  erlang = "Erlang", clojure = "Clojure", scheme = "Scheme", racket = "Racket", prolog = "Prolog",
+  fortran = "Fortran", nim = "Nim", zig = "Zig", dart = "Dart", groovy = "Groovy", maxima = "Maxima",
+}
+
+-- Names that mean "no language yet": VS Code saves a notebook with no kernel picked as plaintext.
+local NO_LANGUAGE = { [""] = true, plaintext = true, text = true, ["plain text"] = true }
+-- The longest label, in display cells (a name from a kernelspec is anyone's text).
+local LABEL_CELLS = 24
+
+-- A name wider than LABEL_CELLS: as many whole characters as leave room for the
+-- ellipsis. Characters of one cell give the first 23 and "…"; wide ones (CJK)
+-- fewer, so the label never takes more than LABEL_CELLS. Widths by strwidth, as
+-- the frame's own math (render.lua dw): strdisplaywidth is not stable for these.
+local function clip_label(name)
+  if #name <= LABEL_CELLS then return name end -- a name never has more cells than bytes
+  if vim.fn.strwidth(name) <= LABEL_CELLS then return name end
+  local out, cells = {}, 0
+  for ch in name:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+    local w = vim.fn.strwidth(ch)
+    if cells + w > LABEL_CELLS - 1 then break end
+    out[#out + 1] = ch
+    cells = cells + w
+  end
+  return table.concat(out) .. "…"
+end
+
+local function name_of(raw)
+  local s = vim.trim((raw:gsub("%c", "")))
+  local lower = s:lower()
+  if NO_LANGUAGE[lower] then return nil end
+  -- "python3", "Python 3", "python3.12", "ipython"
+  if lower:match("^i?python%s*%d*[%.%d]*$") then return "Python" end
+  local hit = M.LANG_NAMES[lower]
+  if hit then return hit end
+  -- "julia-1.12", "c++17", "R 4.3": the name without its version
+  local base = lower:gsub("[%s%-_]*v?%d[%d%.]*$", "")
+  hit = base ~= lower and M.LANG_NAMES[base]
+  if hit then return hit end
+  -- a language this table does not know: its own name, "coconut" as "Coconut"
+  if s:match("^[a-z0-9]+$") then s = s:sub(1, 1):upper() .. s:sub(2) end
+  return clip_label(s)
+end
+
+-- Rows of a notebook share a few names, and the footer asks for one per code cell
+-- at every render: the answers are kept (bounded).
+local name_memo, name_memo_n = {}, 0
+
+-- The name VS Code shows for a language as a kernelspec or a kernel reports it, or nil
+-- when `raw` is no language ("", "plaintext", a number, nil).
+function M.language_name(raw)
+  if type(raw) ~= "string" then return nil end
+  local hit = name_memo[raw]
+  if hit ~= nil then return hit or nil end
+  local name = name_of(raw)
+  if name_memo_n >= 64 then name_memo, name_memo_n = {}, 0 end
+  name_memo[raw] = name or false
+  name_memo_n = name_memo_n + 1
+  return name
+end
+
+-- The label a notebook file names: its language_info name, else its kernelspec's language.
+function M.label_from_metadata(meta)
+  if type(meta) ~= "table" then return nil end
+  local info, spec = meta.language_info, meta.kernelspec
+  return (type(info) == "table" and M.language_name(info.name))
+    or (type(spec) == "table" and M.language_name(spec.language))
+    or nil
+end
+
+-- The label of a code cell's footer: the started kernel's language, else the notebook
+-- file's, else Python.
+function M.language_label(nb)
+  if type(nb) ~= "table" then return "Python" end
+  local meta = nb.notebook_meta
+  return M.language_name(nb.kernel_language) or (type(meta) == "table" and meta.label) or "Python"
+end
+
+-- An image value is made once, when an output enters the model: a list of
+-- lines (nbformat's multiline form, which the backend leaves as a list for an
+-- SVG) is joined, so render (which runs per keystroke) never rejoins it. The
+-- bytes of a raster image are the backend's msgpack bin as it came, and are
+-- never cleaned: white space is part of the image. The backend keeps its own
+-- copy of every output for saving, so the .ipynb is untouched.
+-- A stand-in of the open's answer (Image.is_lazy) stays as it is: its bytes
+-- take its place when it nears a window (image_fetch.lua). One that carries
+-- a small image's bytes (inline) gives them to the model at once, as an open
+-- without stand-ins did, and its box to the layout until they are read.
+-- Nothing of a member is lost on the way back to a file (Image.b64_of gives
+-- the file's text for every value): a list whose text starts like image
+-- bytes (text such as GIF89a..., which the backend sends as a list for that
+-- reason) stays the list it is, and a value that is no text (an object, a
+-- list with anything but strings in it) is no image and stays as it is.
 function M.normalize_output_data(data)
   if type(data) ~= "table" then return end
-  local clean = require("jupynvim.notebook.image").clean_b64
-  for _, mime in ipairs(B64_IMAGE) do
-    if data[mime] ~= nil then data[mime] = clean(data[mime]) end
+  local MIMES = Image.MIMES
+  for i = 1, #MIMES do
+    local mime = MIMES[i]
+    local v = data[mime]
+    if type(v) == "table" then
+      if type(v.jnv_ref) == "table" then
+        local inline = v.inline
+        if type(inline) == "string" or type(inline) == "table" then
+          data[mime] = inline
+          Image.note_hint(data, mime, v)
+          v = inline
+        end
+      end
+      if type(v) == "table" and next(v) ~= nil and vim.islist(v) then
+        local t = Image.text_of(v)
+        if t ~= nil and not Image.raster_magic(t) then data[mime] = t end
+      end
+    end
   end
 end
 
@@ -497,7 +840,7 @@ local function replace_display(outputs, ev)
   local n = 0
   for _, o in ipairs(outputs) do
     if o.transient and o.transient.display_id == ev.display_id then
-      o.data, o.metadata = ev.data, ev.metadata or {}
+      o.data, o.metadata = ev.data, ev.metadata or vim.empty_dict()
       -- the rev bumps the output memo, which keys on lengths and would miss
       -- a same-length update
       o._rev = (o._rev or 0) + 1
@@ -520,7 +863,7 @@ function M.apply_output_event(outputs, ev)
   if kind == "stream" then
     local last = outputs[#outputs]
     if last and last.output_type == "stream" and last.name == ev.name then
-      last.text = (last.text or "") .. ev.text
+      OT.append(last, ev.text)
     else
       table.insert(outputs, { output_type = "stream", name = ev.name, text = ev.text })
     end
@@ -529,13 +872,13 @@ function M.apply_output_event(outputs, ev)
       output_type = "execute_result",
       execution_count = ev.execution_count,
       data = ev.data,
-      metadata = ev.metadata or {},
+      metadata = ev.metadata or vim.empty_dict(),
     })
   elseif kind == "display_data" then
     table.insert(outputs, {
       output_type = "display_data",
       data = ev.data,
-      metadata = ev.metadata or {},
+      metadata = ev.metadata or vim.empty_dict(),
       -- display_id lives here in memory only, for update_display_data
       transient = (type(ev.transient) == "table" and ev.transient.display_id) and ev.transient or nil,
     })
@@ -563,6 +906,11 @@ function M.create(buf, path, session_id, snapshot)
     buf = buf,
     path = path,
     session_id = session_id,
+    -- What a restore needs and the editor never shows: the file's notebook
+    -- metadata and format, and per cell its metadata and unknown fields.
+    metadata = type(snapshot.metadata) == "table" and snapshot.metadata or vim.empty_dict(),
+    nbformat = tonumber(snapshot.nbformat) or 4,
+    nbformat_minor = tonumber(snapshot.nbformat_minor) or 5,
     cells = {},
     cell_state = {},
     border_ns = vim.api.nvim_create_namespace("jupynvim.border:" .. buf),
@@ -588,6 +936,17 @@ function M.create(buf, path, session_id, snapshot)
       source = source,
       execution_count = c.execution_count,
       outputs = c.outputs or {},
+      metadata = type(c.metadata) == "table" and c.metadata or nil,
+      extra = type(c.extra) == "table" and c.extra or nil,
+      -- The place this cell has in the file it was read from (0-based; the
+      -- cells before it are already in nb.cells). A cell is a table that
+      -- inserts, deletes and moves carry along, so it still names the file's
+      -- cell after them, and a cell the editor makes has none. A restore pairs
+      -- cells with the file's by it where an id cannot (a notebook without
+      -- cell ids, or a file whose cells repeat one: the open gives the later
+      -- ones fresh ids), so the file keeps its own form for every cell nobody
+      -- touched.
+      file_index = #nb.cells,
     })
     -- restore the execution bar's duration from saved timing metadata,
     -- so "[n] ✓ 0.3s" survives :wq + reopen like VSCode
@@ -627,6 +986,8 @@ function M.remove(buf)
   -- the widget models go with the session (the backend closes it too)
   if nb then Widgets.drop(nb.session_id) end
   notebooks[buf] = nil
+  -- its frame clock goes with it
+  require("jupynvim.notebook.frame").forget(buf)
 end
 
 function M.all() return notebooks end
@@ -754,6 +1115,101 @@ function Notebook:get_cell(cell_id)
   end
 end
 
+-- The model restore_session takes: what the backend needs to rebuild the
+-- session without the file. Metadata and extra fields are the editor's own
+-- tables, not copies (the metadata is a shallow copy only while widget models
+-- are exported into it, below). Outputs are shallow copies without the editor's `_`
+-- keys, so _rev never leaves the editor (the in-memory transient display id
+-- stays, for update_display_data after a restore; the backend drops it on save).
+-- file_index is the place the cell had in the file the notebook was read from
+-- (see M.create); it is never refreshed and matters only for a cell whose id
+-- names no single file cell. It only decides which of the file's cells a cell
+-- is paired with to keep the file's own form, and no value comes from it.
+function Notebook:to_model()
+  local Embedded = require("jupynvim.notebook.embedded")
+  local cells = {}
+  for i, c in ipairs(self.cells) do
+    local src = c.source or ""
+    if c.cell_type == "markdown" then src = Embedded.postprocess(c.id, src) end
+    local outputs
+    if c.cell_type == "code" then
+      outputs = {}
+      for j, o in ipairs(c.outputs or {}) do
+        local copy = {}
+        for k, v in pairs(o) do
+          if not (type(k) == "string" and k:sub(1, 1) == "_") then copy[k] = v end
+        end
+        -- A stream's text in the notebook's form: the editor keeps a text in the pieces
+        -- it arrived in, or joined into one for its store (notebook/outtext.lua), a list
+        -- no file or backend has, which goes as one string. A file whose list of lines
+        -- that string equals keeps it (the Text rule of core/src/notebook/fileform.rs
+        -- and of ipynb.lua).
+        if o.output_type == "stream" then copy.text = OT.model_text(o) end
+        outputs[j] = copy
+      end
+    end
+    local ec = c.execution_count
+    cells[i] = {
+      id = c.id,
+      cell_type = c.cell_type,
+      source = src,
+      execution_count = ec ~= vim.NIL and ec or nil,
+      outputs = outputs,
+      metadata = c.metadata or vim.empty_dict(),
+      extra = c.extra,
+      file_index = c.file_index,
+    }
+  end
+  local model = {
+    path = self.path,
+    nbformat = self.nbformat,
+    nbformat_minor = self.nbformat_minor,
+    metadata = self.metadata or vim.empty_dict(),
+    cells = cells,
+  }
+  -- The widget models the editor holds go in as the file's widget state, in
+  -- the shape the backend reads from a file (notebook/widgets.lua export), so a
+  -- restored session saves what an opened one would. The notebook's own
+  -- metadata is never changed: the model carries a shallow copy of it, and of
+  -- its `widgets` entry, with the state block set.
+  local list = Widgets.export(self.session_id)
+  if #list > 0 then
+    local state = {}
+    for _, m in ipairs(list) do
+      state[m.model_id] = {
+        model_name = m.model_name,
+        model_module = m.model_module,
+        model_module_version = m.model_module_version,
+        state = m.state,
+        buffers = (#m.buffers > 0) and m.buffers or nil,
+      }
+    end
+    local md = {}
+    for k, v in pairs(self.metadata or {}) do md[k] = v end
+    local w = {}
+    for k, v in pairs(md.widgets or {}) do w[k] = v end
+    w["application/vnd.jupyter.widget-state+json"] = { version_major = 2, version_minor = 0, state = state }
+    md.widgets = w
+    model.metadata = md
+  end
+  -- The editor holds image data as bytes (the backend sends a raster member of
+  -- every map named data as bin): the model leaves in the file's form, every
+  -- such member as its base64 text, once and for the whole model (outputs,
+  -- the widget block, cell and notebook metadata); the editor's own tables
+  -- are never changed (Image.file_form).
+  return Image.file_form(model)
+end
+
+-- The end stamp the backend wrote on a cell (shell.execute_reply, once the
+-- start is there and the end is not), with the same string it sent.
+local function stamp_end(cell, ended)
+  if not ended then return end
+  local ex = type(cell.metadata) == "table" and cell.metadata.execution
+  if type(ex) == "table" and ex["iopub.execute_input"] ~= nil and ex["shell.execute_reply"] == nil then
+    ex["shell.execute_reply"] = ended
+  end
+end
+
 -- Execution states follow JupyterLab's cell model: idle -> queued
 -- (JupyterLab: "scheduled") -> busy (JupyterLab: "running") -> idle. A run
 -- marks its cells queued the moment they are submitted, so the cells still
@@ -840,6 +1296,24 @@ function Notebook:retired(epoch)
   if self.retiring == epoch then self.retiring = nil end
 end
 
+-- Whether a cell of the notebook runs or waits to run: busy, queued, or a
+-- submission the kernel has not taken yet (`pending`). The kernel reads its
+-- shell socket only between runs, so what it is asked meanwhile waits for the
+-- run: the kernel's hover and completion (lsp/kernel.lua) answer nothing at
+-- once while this is true. A run started some other way (the API's, a
+-- script's) marks no cell; the backend answers those (`if_idle`).
+-- Only the notebook's own cells count: a cell deleted while it ran or waited
+-- keeps its state, which nothing clears any more (its events are dropped,
+-- release_pending walks the cells), and the run it left on the kernel is the
+-- backend's to tell, as the API's is.
+function Notebook:running()
+  for _, c in ipairs(self.cells) do
+    local st = self.cell_state[c.id]
+    if st and (st.exec_state == "busy" or st.exec_state == "queued" or (st.pending or 0) > 0) then return true end
+  end
+  return false
+end
+
 -- The backends this notebook's runs went through: a backend that exits
 -- releases the notebooks it ran. Normally one; two when a run was sent in
 -- the moments between :JupynvimUseJob or a reconnect and the old backend's
@@ -896,6 +1370,12 @@ function Notebook:apply_cell_event(cell_id, ev)
     -- print let the next run fill the buffer with whatever it printed. A
     -- hidden output stays hidden, as JupyterLab keeps it collapsed.
     c._output_expanded = nil
+    -- The backend's start stamp in the cell's execution metadata, with the
+    -- same key and string it wrote (a new run replaces the old stamps).
+    if ev.started then
+      if type(c.metadata) ~= "table" then c.metadata = vim.empty_dict() end
+      c.metadata.execution = { ["iopub.execute_input"] = ev.started }
+    end
     -- start the execution stopwatch (drives the VSCode-style "[1] ✓ 0.1s"
     -- bar; live elapsed while busy, frozen duration once idle)
     if not stale then
@@ -930,6 +1410,7 @@ function Notebook:apply_cell_event(cell_id, ev)
       st.exec_state = ev.state
     end
     self.cell_state[cell_id] = st
+    stamp_end(c, ev.ended)
   elseif kind == "execute_reply" then
     -- A run whose cell was cleared while it ran ends with its count, as
     -- JupyterLab sets it from the reply (an aborted reply has none). The
@@ -938,6 +1419,7 @@ function Notebook:apply_cell_event(cell_id, ev)
     if (ec == nil or ec == vim.NIL) and type(ev.execution_count) == "number" and ev.execution_count > 0 then
       c.execution_count = ev.execution_count
     end
+    stamp_end(c, ev.ended)
     -- Nothing else changes. In particular a queued cell is NOT released here:
     -- the reply rides the shell channel and can land after the iopub idle
     -- that already finished the cell, i.e. after the cell was queued again

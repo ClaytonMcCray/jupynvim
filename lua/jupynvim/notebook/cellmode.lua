@@ -82,6 +82,15 @@ function M.cell_idx_at(buf, lnum)
 end
 
 function M.mode(buf) return (state[buf] or {}).mode or "edit" end
+-- The mode a notebook opens in: command, with no cell being edited. The open
+-- sets it before its first render (which comes before attach, and is what
+-- the redraw attach ends with paints), so that render draws every cell as the
+-- notebook stays. Read before it, the "edit" above (a buffer not known yet)
+-- or the mode a notebook read again in place was left in drew the selected
+-- markdown or raw cell as its edit box for the first frame.
+function M.opening(buf)
+  state[buf] = { mode = "command", pos = {}, region = "src" }
+end
 function M._state_for_test(buf) return state[buf] or {} end
 function M.is_command(buf) return M.mode(buf) == "command" end
 
@@ -117,7 +126,49 @@ function M.statuscol(buf)
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     buf = vim.api.nvim_get_current_buf()
   end
-  return M._statuscol_for(buf, vim.v.lnum, vim.v.virtnum)
+  local lnum, virtnum = vim.v.lnum, vim.v.virtnum
+  -- The topline's own rows (see M._stc_top): a row Neovim numbers with a line above the window's topline and a
+  -- virtual number that counts on from 0 is a row of the topline.
+  if virtnum >= 0 then
+    local top = M._stc_top[vim.g.statusline_winid]
+    if top and lnum < top then lnum = top end
+  end
+  return M._statuscol_for(buf, lnum, virtnum)
+end
+
+-- The topline (1-based) of each window of the redraw that is drawing it. With the filler rows under the line above the
+-- topline hidden in whole or part (a view that starts at a cell separator, with the previous cell's blank row, bottom
+-- border and gap scrolled off above it), Neovim evaluates the first rows of the topline with the number of the line
+-- above it and a virtual number that counts on from 0 (as many rows as filler rows are hidden; plain Neovim 0.11 and
+-- 0.12 do the same under any line that has virtual lines), so the statuscolumn drew that line's gutter, its relative
+-- number and left border, over the next cell's top border. Of the lines above the topline only filler rows are on
+-- the screen, and they have v:virtnum < 0, so a row with v:virtnum >= 0 and a v:lnum below the topline is a row of
+-- the topline: the rule in M.statuscol. The border provider (render.lua) records the window it is asked to draw in
+-- on_win, for every window and before its early returns, and clears the table in on_end, so an evaluation outside a
+-- redraw cycle (a test, nvim_eval_statusline) is never remapped. g:statusline_winid is the window being drawn for the
+-- 'statuscolumn' this module sets (the "%!" form), on Neovim 0.11 and 0.12.
+M._stc_top = {}
+
+-- The filler rows between line `lnum` (1-based) and the next one, all of
+-- them: the virtual rows of any plugin under this line and above the next.
+-- Neovim gives each of them v:lnum = lnum and v:virtnum = -(the rows left,
+-- itself included), so the first one is virtnum = -rows. A leftcol row
+-- counts here and is never evaluated by the statuscolumn. Inside a pcall
+-- because an error in a 'statuscolumn' expression makes Neovim drop the
+-- option.
+function M._rows_after(buf, lnum)
+  local win = vim.fn.bufwinid(buf)
+  if win == -1 then return 0 end
+  local th = vim.api.nvim_win_text_height
+  local ok, n = pcall(function()
+    if lnum < vim.api.nvim_buf_line_count(buf) then
+      return th(win, { start_row = lnum, end_row = lnum }).fill
+    end
+    -- rows under the last line count only in a call with no end_row
+    return th(win, { start_row = lnum - 1 }).fill
+      - th(win, { start_row = lnum - 1, end_row = lnum - 1 }).fill
+  end)
+  return ok and n or 0
 end
 
 -- Pure form (testable): gutter content for (buf, lnum, virtnum).
@@ -141,19 +192,27 @@ function M._statuscol_for(buf, lnum, virtnum)
   local editing = (not command) and idx == ((st and st.edit_idx) or sel)
   local boxed = (cell and cell.cell_type == "code") or editing
   -- selection indicator: far-left bar (VSCode), same for every cell type;
-  -- frames themselves stay calm and identical. Virtual rows (images,
-  -- spacers, table borders) and output rows keep the bar so it runs the
-  -- cell's full height without gaps.
+  -- frames themselves stay calm and identical. Every row this function draws
+  -- has the bar: source and output lines, the blank row under a code cell's
+  -- last line, markdown's virtual rows (table borders, images). The rows
+  -- that cover the gutter (virt_lines_leftcol: the header and footer
+  -- borders, images, the gap before them) are never evaluated here and have
+  -- none; that is also why the blank row is not one of them.
   local bar = (idx == sel) and "%#JupynvimBarSel#▌%*" or " "
   local in_src = line0 < r.stop
-  if virtnum < 0 or not in_src or not boxed then
+  -- The blank row under the last line is the first filler row after it
+  -- (virtnum = -the rows under the line): it also gets the left border.
+  local spacer = virtnum < 0 and boxed and lnum == r.stop and virtnum == -M._rows_after(buf, lnum)
+  if (virtnum < 0 and not spacer) or not in_src or not boxed then
     return bar .. string.rep(" ", M.GUTTER - 1)
   end
   local cbusy = cell and nb.cell_state and nb.cell_state[cell.id]
     and nb.cell_state[cell.id].exec_state == "busy"
   local edge = "%#" .. (cbusy and "JupynvimBusy" or "JupynvimBorder") .. "#│%* "
-  if virtnum > 0 then
-    return bar .. "    " .. edge  -- wrap continuation rows carry no number
+  if virtnum ~= 0 then
+    -- wrap continuation rows (virtnum > 0) carry no number; the blank row
+    -- under the last line (virtnum < 0, the spacer) none either
+    return bar .. "    " .. edge
   end
   -- RELATIVE numbering in EVERY cell, anchored on the cell's "current line",
   -- which is ALWAYS highlighted ORANGE. The current line is, in order: the live
@@ -219,7 +278,7 @@ local function with_modifiable(buf, fn)
 end
 M.with_modifiable = with_modifiable
 
-function M.enter_command(buf)
+function M.enter_command(buf, opts)
   buf = buf or vim.api.nvim_get_current_buf()
   state[buf] = state[buf] or { pos = {} }
   local win = vim.fn.bufwinid(buf)
@@ -248,8 +307,99 @@ function M.enter_command(buf)
   -- mode, so it must not be highlighted. Restored on edit (see enter_edit).
   if win ~= -1 then pcall(function() vim.wo[win].cursorline = false end) end
   refresh_render(buf)
-  vim.cmd("redraw")
+  -- opts.redraw == false: the caller paints when its frames exist (the open)
+  if not (opts and opts.redraw == false) then vim.cmd("redraw") end
 end
+
+-- Show the virtual lines above buffer line 1 (the first cell's top border) in
+-- window `win`: the view goes to topline 1 with exactly that many filler rows
+-- above it. The count is read from the extmarks and must be exact: Neovim's
+-- update_topline drops a topfill larger than the filler rows that exist (a
+-- topfill of 5 over one border row came back as 0 and the border stayed
+-- hidden). With `keep_cursor` the cursor line and column are kept, and only a
+-- window that is still at topline 1 is touched (the user may have scrolled
+-- away); without it the cursor is left where the caller put it. Returns false
+-- when no filler rows exist above line 1, i.e. the border is not drawn yet:
+-- call this after the render that draws it (a scheduled callback queued after
+-- the scheduled render, as enter_edit and goto_cell do). A render that changes
+-- the count takes the view along by itself (render.lua, follow_fill), which is
+-- also what shows the border on open.
+function M.reveal_first_border(buf, win, keep_cursor)
+  -- it also runs from queued callbacks: the buffer or window may be gone by then
+  if not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(win) then return false end
+  local n = require("jupynvim.notebook.render").fill_above(buf, 1)
+  if n == 0 then return false end
+  vim.api.nvim_win_call(win, function()
+    if keep_cursor then
+      local v = vim.fn.winsaveview()
+      -- winrestview redraws the window: not for a view that is already there
+      if v.topline == 1 and v.topfill ~= n then
+        pcall(vim.fn.winrestview, { topline = 1, topfill = n, lnum = v.lnum, col = v.col })
+      end
+    else
+      pcall(vim.fn.winrestview, { topline = 1, topfill = n })
+    end
+  end)
+  return true
+end
+
+-- ── the search preview ────────────────────────────────────────────────────
+-- 'incsearch' and 'inccommand' preview what is typed in the command line (/, ?, :g/, :%s/) with the view its match
+-- needs: near the top of the notebook that is line 1 at topfill 0, the first cell's top border above it hidden,
+-- and no WinScrolled fires until the command line ends (Enter lands with the border by the handler on
+-- WinScrolled). A decoration provider's on_start runs before any window of a redraw is drawn, so the view is set
+-- there, in the redraw that would have shown the row without the border; a scheduled callback comes after that
+-- redraw (a frame without the border on every key). The view is only set where the preview moved it to line 1
+-- short of the rows: a view the command line was opened in and that the preview left alone (a match in sight, a
+-- border a scroll key hid) is not touched, and nothing is set outside command-line mode (one nil test a redraw).
+-- It asks for as many rows as fit with the cursor line (the match) on screen, below 'scrolloff'.
+local preview_ns = vim.api.nvim_create_namespace("jupynvim.cellmode.preview")
+local preview_group = vim.api.nvim_create_augroup("jupynvim.cellmode.preview", { clear = true })
+local cmd_view   -- the notebook window the command line was opened from and its view: { win, buf, topline, topfill }
+M._preview_reveals = 0   -- test hook: the views the provider set
+
+vim.api.nvim_create_autocmd("CmdlineEnter", {
+  group = preview_group,
+  callback = function()
+    local win = vim.api.nvim_get_current_win()
+    local buf = vim.api.nvim_win_get_buf(win)
+    if not Notebook.get(buf) then
+      cmd_view = nil
+      return
+    end
+    local v = vim.fn.winsaveview()
+    cmd_view = { win = win, buf = buf, topline = v.topline, topfill = v.topfill }
+  end,
+})
+vim.api.nvim_create_autocmd("CmdlineLeave", {
+  group = preview_group,
+  callback = function() cmd_view = nil end,
+})
+
+local function preview_on_start()
+  local cv = cmd_view
+  if not cv then return end
+  local win = vim.api.nvim_get_current_win()
+  if win ~= cv.win or vim.api.nvim_win_get_buf(win) ~= cv.buf then return end
+  local v = vim.fn.winsaveview()
+  if v.topline ~= 1 or (v.topline == cv.topline and v.topfill == cv.topfill) then return end
+  local n = require("jupynvim.notebook.render").fill_above(cv.buf, 1)
+  if v.topfill >= n then return end
+  local H = vim.api.nvim_win_get_height(win)
+  local so = vim.wo[win].scrolloff
+  if so < 0 then so = vim.o.scrolloff end
+  so = math.min(so, math.floor((H - 1) / 2))
+  local ok, th = pcall(vim.api.nvim_win_text_height, win, { start_row = 0, end_row = v.lnum - 1 })
+  if not ok or type(th) ~= "table" or not th.all then return end
+  local k = math.min(n, H - (th.all - n) - so)
+  if k <= v.topfill then return end
+  if pcall(vim.fn.winrestview, { topline = 1, topfill = k, lnum = v.lnum, col = v.col }) then
+    M._preview_reveals = M._preview_reveals + 1
+  end
+end
+-- as the border's provider: interpreted, no trace
+if jit then jit.off(preview_on_start, true) end
+vim.api.nvim_set_decoration_provider(preview_ns, { on_start = preview_on_start })
 
 function M.enter_edit(buf, keys)
   buf = buf or vim.api.nvim_get_current_buf()
@@ -278,14 +428,7 @@ function M.enter_edit(buf, keys)
   -- line 1; pull it into view
   if idx == 1 and win ~= -1 then
     vim.schedule(function()
-      if vim.api.nvim_win_is_valid(win) then
-        vim.api.nvim_win_call(win, function()
-          local v = vim.fn.winsaveview()
-          if v.topline == 1 then
-            pcall(vim.fn.winrestview, { topline = 1, topfill = 5, lnum = v.lnum, col = v.col })
-          end
-        end)
-      end
+      M.reveal_first_border(buf, win, true)
     end)
   end
   if keys then
@@ -305,8 +448,12 @@ local function select_cell(buf, idx)
   -- redrawn live with the cursor) and NO reveal-scroll: forcing a layout
   -- pass via line("w$") + normal! <C-e> on every j/k thrashed redraws
   -- (badly, against the gif's continuous frame writes) and made cell
-  -- navigation laggy. nvim's own scrolloff keeps the cell in view.
+  -- navigation laggy. nvim's own scrolloff keeps the cell in view. The one
+  -- exception is the arrival at the first cell, where a cursor move does not
+  -- bring its top border along: j and k elsewhere cost nothing, and a view
+  -- already there is left alone.
   pcall(vim.api.nvim_win_set_cursor, win, { r.start + 1, 0 })
+  if idx == 1 then M.reveal_first_border(buf, win, true) end
 end
 
 function M.move_selection(buf, delta)
@@ -333,6 +480,9 @@ function M.goto_cell(buf, idx)
   st.region = "src"
   pcall(vim.api.nvim_win_set_cursor, win, { r.start + 1, 0 })
   refresh_render(buf)  -- the edited-cell frame follows, and markdown shows raw
+  if idx == 1 then
+    vim.schedule(function() M.reveal_first_border(buf, win, true) end)
+  end
 end
 
 -- whole-cell clipboard (source lines + type), VSCode yy/p semantics
@@ -353,9 +503,9 @@ function M.yank_cell(buf, opts)
   end
 end
 
--- Cell-level undo stack. Vim's own undo cannot put a deleted cell back: the
--- delete also mutates nb.cells and tells the backend, and command mode makes
--- the buffer nomodifiable, so `u` did nothing at all.
+-- Cell-level undo and redo stacks. Vim's own undo cannot put a deleted cell
+-- back: the delete also mutates nb.cells and tells the backend, and command
+-- mode makes the buffer nomodifiable, so `u` did nothing at all.
 --
 -- Every cell-level mutation is recorded IN ORDER, not just deletes. Recording
 -- deletes alone made `u` mean "re-insert the last deleted cell", so dd then p
@@ -363,36 +513,101 @@ end
 --   { op = "delete", id, index, lines, cell_type } -> undo re-inserts it
 --   { op = "insert", id }                       -> undo removes that cell
 --   { op = "move", id, delta }                  -> undo moves it back
+-- The redo stack holds what <C-r> does again:
+--   { op = "insert", id, index, lines, cell_type } -> redo re-inserts it
+--   { op = "delete", id }                       -> redo removes that cell
+--   { op = "move", id, delta }                  -> redo moves it by delta
+-- Both live as long as the opened notebook: attach starts them empty and a
+-- wipe drops them.
 local _undo = {}
+local _redo = {}
 
-function M.push_undo(buf, entry)
+local function find_cell(buf, id)
+  local nb = Notebook.get(buf)
+  for i, c in ipairs(nb and nb.cells or {}) do
+    if c.id == id then return i end
+  end
+end
+
+-- Whether the cell at index `at` has anywhere to go by `delta`. A move that
+-- stays in place never lands, so its entry would never leave its stack.
+local function can_move(buf, at, delta)
+  local nb = Notebook.get(buf)
+  local n = nb and #nb.cells or 0
+  return math.max(1, math.min(n, at + delta)) ~= at
+end
+
+-- A re-inserted cell gets a new id; older entries on BOTH stacks follow it.
+local function remap_id(buf, old, new)
+  if not old then return end
+  for _, stack in ipairs({ _undo[buf] or {}, _redo[buf] or {} }) do
+    for _, x in ipairs(stack) do
+      if x.id == old then x.id = new end
+    end
+  end
+end
+
+local function raw_push(buf, entry)
   _undo[buf] = _undo[buf] or {}
   table.insert(_undo[buf], entry)
   if #_undo[buf] > 50 then table.remove(_undo[buf], 1) end
 end
 
+local function push_redo(buf, entry)
+  _redo[buf] = _redo[buf] or {}
+  table.insert(_redo[buf], entry)
+end
+
+-- An entry leaves its stack when the operation that replays it has landed,
+-- and the matching entry goes onto the other stack then. A backend that
+-- refuses the operation changes neither stack, so the same key tries again.
+local function take(stack, e)
+  for i = #stack, 1, -1 do
+    if stack[i] == e then table.remove(stack, i); return end
+  end
+end
+
+-- Called for every fresh cell mutation: a new action invalidates redo history.
+function M.push_undo(buf, entry)
+  _redo[buf] = nil
+  raw_push(buf, entry)
+end
+
+-- the undo and the redo stack of a buffer, nil once dropped
+function M._history_for_test(buf) return _undo[buf], _redo[buf] end
+
 function M.undo_cell(buf, api)
+  -- the operation before this one has landed, and its entry with it
+  if api._settle then api._settle(buf) end
   local stack = _undo[buf]
-  if not (stack and #stack > 0) then
+  local e = stack and stack[#stack]
+  if not e then
     vim.notify("jupynvim: nothing to undo", vim.log.levels.INFO)
     return
   end
-  local e = table.remove(stack)
   if e.op == "insert" or e.op == "move" then
     -- Find the cell by id. An insert used to be remembered by its index, so
     -- moving the new cell and pressing u deleted whichever cell had taken
     -- that index, unrecorded, so a second u could not bring it back.
-    local nb = Notebook.get(buf)
-    local at
-    for i, c in ipairs(nb and nb.cells or {}) do
-      if c.id == e.id then at = i; break end
+    local at = find_cell(buf, e.id)
+    if not at or (e.op == "move" and not can_move(buf, at, -e.delta)) then
+      table.remove(stack)  -- already gone, or already back: undo the one before
+      return M.undo_cell(buf, api)
     end
-    if not at then return M.undo_cell(buf, api) end  -- already gone: undo the one before
     select_cell(buf, at)
     if e.op == "insert" then
-      with_modifiable(buf, function() api.delete_cell(buf, true) end)
+      -- `done` is the delete as it landed: the cell's index, lines and type
+      with_modifiable(buf, function()
+        api.delete_cell(buf, function(done)
+          take(stack, e)
+          push_redo(buf, vim.tbl_extend("force", done, { op = "insert" }))
+        end)
+      end)
     else
-      api.move_cell(buf, -e.delta, true)
+      api.move_cell(buf, -e.delta, function(done)
+        take(stack, e)
+        push_redo(buf, { op = "move", id = done.id, delta = -done.delta })
+      end)
     end
   else
     -- record = false: replaying must not push its own inverse back on. The
@@ -400,12 +615,51 @@ function M.undo_cell(buf, api)
     M.insert_cell_with(buf, api, e.index, e.lines, e.cell_type, {
       record = false,
       on_cell = function(new_id)
-        if not e.id then return end
-        for _, x in ipairs(_undo[buf] or {}) do
-          if x.id == e.id then x.id = new_id end
-        end
+        take(stack, e)
+        remap_id(buf, e.id, new_id)
+        push_redo(buf, { op = "delete", id = new_id })
       end,
     })
+  end
+end
+
+function M.redo_cell(buf, api)
+  if api._settle then api._settle(buf) end
+  local stack = _redo[buf]
+  local e = stack and stack[#stack]
+  if not e then
+    vim.notify("jupynvim: nothing to redo", vim.log.levels.INFO)
+    return
+  end
+  if e.op == "insert" then
+    M.insert_cell_with(buf, api, e.index, e.lines, e.cell_type, {
+      record = false,
+      on_cell = function(new_id)
+        take(stack, e)
+        remap_id(buf, e.id, new_id)
+        raw_push(buf, { op = "insert", id = new_id })
+      end,
+    })
+    return
+  end
+  local at = find_cell(buf, e.id)
+  if not at or (e.op == "move" and not can_move(buf, at, e.delta)) then
+    table.remove(stack)
+    return M.redo_cell(buf, api)
+  end
+  select_cell(buf, at)
+  if e.op == "move" then
+    api.move_cell(buf, e.delta, function(done)
+      take(stack, e)
+      raw_push(buf, done)
+    end)
+  else -- "delete"
+    with_modifiable(buf, function()
+      api.delete_cell(buf, function(done)
+        take(stack, e)
+        raw_push(buf, done)
+      end)
+    end)
   end
 end
 
@@ -465,17 +719,24 @@ end
 -- These scroll only outside insert mode. In it <C-u> and <C-w> delete, <C-d>
 -- dedents and <C-e> and <C-y> copy a character, and <C-u> at a cell's start
 -- joins it onto the separator, which is no reason to leave the cursor where
--- a broken layout put it.
-local CTRL_SCROLL = {}
+-- a broken layout put it. After CTRL-X, <C-e> and <C-y> scroll in insert and
+-- Replace mode too, and go on scrolling while that submode lasts
+-- (i_CTRL-X_CTRL-E): complete_info() reads "ctrl_x" when the first comes and
+-- "scroll" from the second on, "" for a plain <C-e> or <C-y>.
+local CTRL_SCROLL, CTRLX_SCROLL = {}, {}
 for _, k in ipairs({ "<C-e>", "<C-y>", "<C-d>", "<C-u>", "<C-f>", "<C-b>" }) do
   CTRL_SCROLL[vim.keycode(k)] = true
 end
+CTRLX_SCROLL[vim.keycode("<C-e>")], CTRLX_SCROLL[vim.keycode("<C-y>")] = true, true
 local function scrolls(k)
   if not k or k == "" then return false end
   if SCROLL_KEYS[k] then return true end
   if not CTRL_SCROLL[k] then return false end
   local m = vim.api.nvim_get_mode().mode:sub(1, 1)
-  return m ~= "i" and m ~= "R"
+  if m ~= "i" and m ~= "R" then return true end
+  if not CTRLX_SCROLL[k] then return false end
+  local cm = vim.fn.complete_info({ "mode" }).mode
+  return cm == "ctrl_x" or cm == "scroll"
 end
 -- A mouse button, with or without modifiers or a multi-click prefix.
 local CLICK_KEYS = {}
@@ -506,7 +767,9 @@ vim.on_key(function(key, typed)
     if (key == "\18" or typed == "\18") and vim.api.nvim_get_mode().mode == "n" then
       local buf = vim.api.nvim_get_current_buf()
       local nb = Notebook.get(buf)
-      if nb and nb._redo_to and #nb._redo_to > 0 then
+      -- Command mode: <C-r> redoes a cell operation and the text is locked.
+      -- The target of a text redo stays for the next <C-r> while editing.
+      if nb and not M.is_command(buf) and nb._redo_to and #nb._redo_to > 0 then
         local before = vim.fn.changenr()
         vim.schedule(function()
           if vim.api.nvim_buf_is_valid(buf) then require("jupynvim")._redo_after_branch(buf, before) end
@@ -661,9 +924,89 @@ function M.focus_source(buf)
   pcall(vim.api.nvim_win_set_cursor, win, { math.max(r.stop, r.start + 1), 0 })
 end
 
+-- ── keys passed on while editing ───────────────────────────────────────────
+-- u, <C-r>, dd, p, i, <CR> and the other keys cell mode takes are maps of the
+-- notebook buffer, so while editing they hid the user's own global map of the
+-- same key: <C-r> ran plain redo where the user had mapped it to a redo that
+-- highlights the change. Passed on, a key does what it does in any other
+-- buffer: the user's global map when there is one, else vim's own command.
+-- The maps return keys (expr), so vim itself keeps the count and register
+-- typed before them, runs them in order with the rest of a macro, and stops
+-- a loop of maps with E223 as it does anywhere.
+local PASS_ON, PASS_KEY = "<Plug>(jupynvim-pass-on)", "<Plug>(jupynvim-pass-key)"
+local PASS_ON_RAW, PASS_KEY_RAW = vim.keycode(PASS_ON), vim.keycode(PASS_KEY)
+local pass_lhs -- the keys of the map being passed on, for M._pass_skip
+
+-- The user's global normal mode map the keys `raw` start with, the longest
+-- (dd finds a map of d when there is none of dd), and the keys it matched.
+-- lhsrawalt is the form a typed <C-r> has; lhsraw keeps the modifier.
+local function global_map(raw)
+  local best, keys
+  for _, m in ipairs(vim.api.nvim_get_keymap("n")) do
+    for _, l in ipairs({ m.lhsraw, m.lhsrawalt }) do
+      if l ~= "" and #l <= #raw and raw:sub(1, #l) == l and #l > #(keys or "") then
+        best, keys = m, l
+      end
+    end
+  end
+  return best, keys
+end
+
+-- Vim maps the keys of a recursive map again, but not the first one when
+-- they start with the map's own keys: nmap <C-r> <C-r>zz redoes, then zz.
+-- Run under PASS_ON, the map's keys are not its own any more, so this does
+-- it: the first key goes through PASS_KEY, which is not mapped again. Every
+-- key cell mode passes on starts with a one-byte key.
+function M._pass_skip(keys)
+  keys = keys == nil and "" or tostring(keys)
+  if pass_lhs and keys:sub(1, #pass_lhs) == pass_lhs then
+    return PASS_KEY_RAW .. keys:sub(2)
+  end
+  return keys
+end
+
+-- The keys `lhs` stands for with cell mode's map out of the way. The user's
+-- map is copied to PASS_ON in this buffer, with its flags and script, and
+-- PASS_ON is returned with the keys typed after the part it matched.
+local function pass_on(lhs)
+  local raw = vim.keycode(lhs)
+  local m, keys = global_map(raw)
+  -- vim's own command: a map's keys that start with its own are not mapped again
+  if not m then return raw end
+  local recursive = m.noremap ~= 1
+  pass_lhs = keys
+  if recursive then
+    vim.api.nvim_buf_set_keymap(0, "n", PASS_KEY, vim.fn.keytrans(keys:sub(1, 1)),
+      { noremap = true, nowait = true })
+  end
+  if m.callback and m.expr == 1 then
+    -- an expr map in Lua: its keys come back here, for <> notation and the rule above
+    vim.api.nvim_buf_set_keymap(0, "n", PASS_ON, "", { expr = true, noremap = not recursive,
+      silent = m.silent == 1, nowait = true, replace_keycodes = false, callback = function()
+        local out = m.callback()
+        if m.replace_keycodes == 1 and type(out) == "string" then out = vim.keycode(out) end
+        if recursive then return M._pass_skip(out) end
+        return out == nil and "" or out
+      end })
+  else
+    local d = vim.deepcopy(m)
+    d.lhs, d.lhsraw, d.lhsrawalt, d.buffer, d.nowait = PASS_ON, PASS_ON_RAW, nil, 1, 1
+    if recursive and m.expr == 1 then
+      d.rhs = "v:lua.require'jupynvim.notebook.cellmode'._pass_skip(" .. m.rhs .. ")"
+    elseif recursive and m.rhs then -- a Lua function map has no keys to look at
+      local r = vim.keycode(m.rhs)
+      if r:sub(1, #keys) == keys then d.rhs = PASS_KEY .. vim.fn.keytrans(r:sub(2)) end
+    end
+    vim.fn.mapset("n", false, d)
+  end
+  return PASS_ON_RAW .. raw:sub(#keys + 1)
+end
+
 -- ── attach ─────────────────────────────────────────────────────────────────
 function M.attach(buf, api)
   state[buf] = { mode = "edit", pos = {}, region = "src" }
+  -- a notebook read again (:e!) is another cell list: its history starts over
+  _undo[buf], _redo[buf] = nil, nil
 
   -- Notebook navigation should be instant (one-shot cell-to-cell), not the
   -- smooth-scroll "dragging" animation. snacks.scroll (a LazyVim default) runs
@@ -679,26 +1022,36 @@ function M.attach(buf, api)
     vim.keymap.set(mode, lhs, fn, { buffer = buf, silent = true, nowait = true, desc = desc })
   end
 
-  -- command-mode key, falling through to a custom edit-mode behavior
+  -- What a key below does, as a map of its own that the key's map returns.
+  -- Returned keys run in place, with the count and register typed before
+  -- the key, so a macro or fast typing runs them in order.
+  local n_actions = 0
+  local function action(fn)
+    n_actions = n_actions + 1
+    local plug = "<Plug>(jupynvim-cell-" .. n_actions .. ")"
+    vim.keymap.set("n", plug, fn, { buffer = buf })
+    return vim.keycode(plug)
+  end
+  -- a key whose map returns the keys route() gives (see pass_on)
+  local function keymap(lhs, route, desc)
+    vim.keymap.set("n", lhs, route, { buffer = buf, nowait = true, expr = true, remap = true,
+      replace_keycodes = false, desc = desc })
+  end
+
+  -- command-mode key, falling through to a custom edit-mode behavior, or
+  -- passed on while editing
   local function cmdmap(lhs, fn, desc, edit_fn)
-    map("n", lhs, function()
-      if M.is_command(buf) then
-        fn()
-        -- a cell add, delete or move lands when the backend answers: the
-        -- keys typed after it wait for that, or b then dd deleted the cell
-        -- b was adding to
-        if api and api._settle then api._settle(buf) end
-      elseif edit_fn then
-        edit_fn()
-      else
-        -- The key goes to the FRONT of typeahead, with its count and
-        -- register, so a macro or fast typing runs it in order. Appended, it
-        -- ran after whatever keys were already queued.
-        local pre = (vim.v.register ~= '"' and ('"' .. vim.v.register) or "")
-          .. (vim.v.count > 0 and tostring(vim.v.count) or "")
-        vim.api.nvim_feedkeys(
-          pre .. vim.api.nvim_replace_termcodes(lhs, true, false, true), "ni", false)
-      end
+    local cmd = action(function()
+      fn()
+      -- a cell add, delete or move lands when the backend answers: the
+      -- keys typed after it wait for that, or b then dd deleted the cell
+      -- b was adding to
+      if api and api._settle then api._settle(buf) end
+    end)
+    local edit = edit_fn and action(edit_fn)
+    keymap(lhs, function()
+      if M.is_command(buf) then return cmd end
+      return edit or pass_on(lhs)
     end, desc)
   end
 
@@ -797,18 +1150,19 @@ function M.attach(buf, api)
     with_modifiable(buf, function() api.delete_cell(buf) end)
   end, "jupynvim: delete cell")
   cmdmap("u", function() M.undo_cell(buf, api) end, "jupynvim: undo cell delete")
+  cmdmap("<C-r>", function() M.redo_cell(buf, api) end, "jupynvim: redo cell action")
   -- U takes back the changes on the line changed last, which vim knows by
   -- number only. An output written since, above that line, shifted the
   -- lines, and U rewrote whatever line took the number, in another cell.
-  map("n", "U", function()
+  local shifted_U = action(function()
+    vim.notify("jupynvim: an output moved the lines since that change, so U could hit another line. Use u.",
+      vim.log.levels.WARN)
+  end)
+  keymap("U", function()
+    if M.is_command(buf) then return "" end
     local nb = Notebook.get(buf)
-    if M.is_command(buf) then return end
-    if nb and nb._shifted then
-      vim.notify("jupynvim: an output moved the lines since that change, so U could hit another line. Use u.",
-        vim.log.levels.WARN)
-      return
-    end
-    vim.api.nvim_feedkeys("U", "ni", false)
+    if nb and nb._shifted then return shifted_U end
+    return pass_on("U")
   end, "jupynvim: U, unless an output moved the lines")
   cmdmap("yy", function() M.yank_cell(buf) end, "jupynvim: yank cell")
   cmdmap("p", function() M.paste_cell(buf, api) end, "jupynvim: paste cell below")
@@ -822,14 +1176,10 @@ function M.attach(buf, api)
   end, "jupynvim: add cell below")
 
   -- Enter edit mode. Enter = plain focus; i/o/O carry their editing intent.
-  map("n", "<CR>", function()
-    if M.is_command(buf) then
-      M.enter_edit(buf)
-    else
-      -- at the front of typeahead with its count, like cmdmap's keys
-      vim.api.nvim_feedkeys((vim.v.count > 0 and tostring(vim.v.count) or "")
-        .. vim.api.nvim_replace_termcodes("<CR>", true, false, true), "ni", false)
-    end
+  local enter = action(function() M.enter_edit(buf) end)
+  keymap("<CR>", function()
+    if M.is_command(buf) then return enter end
+    return pass_on("<CR>")
   end, "jupynvim: edit cell")
   cmdmap("i", function() M.enter_edit(buf) end, "jupynvim: edit cell")
   cmdmap("I", function() M.enter_edit(buf, "I") end, "jupynvim: edit cell")
@@ -887,6 +1237,7 @@ function M.attach(buf, api)
       show_cursor()
       state[buf] = nil
       _range_cache[buf] = nil
+      _undo[buf], _redo[buf] = nil, nil
     end,
   })
   -- Any layout change (opening/closing the explorer or a terminal, a manual
@@ -901,27 +1252,23 @@ function M.attach(buf, api)
   -- may swallow it inside its own terminal, bypassing our dispatcher). So:
   -- re-render (fixes width) AND force a redraw (flushes the stale screen).
   -- The redraw is what actually repairs the "broken after C-/" case.
-  local resize_pending = false
   local function resize_refresh()
     if not vim.api.nvim_buf_is_valid(buf) then return end
-    if vim.fn.bufwinid(buf) == -1 then return end
+    local win = vim.fn.bufwinid(buf)
+    if win == -1 then return end
     -- Skip while the cmdline is open. Typing ":" pops a completion float, which
     -- fires WinNew/WinClosed; re-rendering the frames then (with the cmdline
     -- popup as the active window) drew them off-shape until Esc.
     if vim.fn.getcmdtype() ~= "" then return end
-    if resize_pending then return end  -- coalesce bursts into one redraw
-    resize_pending = true
-    refresh_render(buf)
-    vim.schedule(function()
-      resize_pending = false
-      local win = vim.fn.bufwinid(buf)
-      if vim.api.nvim_buf_is_valid(buf) and win ~= -1 then
-        pcall(vim.cmd, "redraw")
-        -- the left frame is the statuscolumn, which a plain redraw leaves stale
-        -- on undirtied source lines; force it to re-evaluate too
-        pcall(vim.api.nvim__redraw, { win = win, statuscolumn = true, valid = false })
-      end
-    end)
+    local nb = Notebook.get(buf)
+    if not nb then return end
+    -- One request: the buffer's frame clock coalesces a burst of these events into
+    -- one render, then the redraw that follows it. The left frame is the
+    -- statuscolumn, which a plain redraw leaves stale on undirtied source lines;
+    -- force it to re-evaluate too, after the render and not before it.
+    require("jupynvim.notebook.frame").request(nb, {
+      render = true, win = win, repaint = { redraw = true, statuscolumn = true },
+    })
   end
   local resize_group = vim.api.nvim_create_augroup("jupynvim_resize_" .. buf, { clear = true })
   -- The mouse wheel scrolls the window under it, even when another window has
@@ -929,9 +1276,51 @@ function M.attach(buf, api)
   -- comes with the key that brought focus back, not a scroll key, so record
   -- where the cursor was left, per window. WinScrolled also fires for a
   -- window that only changed size, which moves no cursor.
+  -- A cursor motion that brings the view up to line 1 (gg in a long first cell,
+  -- k, a search, :1, <C-o>, a jump into the first cell) leaves the rows above
+  -- line 1 scrolled off, the first cell's top border among them: Neovim shows
+  -- them for a scroll key only. zz, z. and zt near the top (n mapped to nzzzv
+  -- among them) leave the view on line 1 and drop the rows, which moves no
+  -- topline, only topfill. A window made shorter cuts them to keep the cursor
+  -- line on screen, and made taller again (:cclose, a split closed, a terminal
+  -- grown back) it gets none of them back. They come back here, before the
+  -- redraw, so no frame goes without them; where they do not all fit with the
+  -- cursor line, Neovim keeps the cursor line and shows what fits. A scroll key
+  -- stops where the user asked: a view it left on line 1 short of the rows
+  -- (`hidden`) keeps that through keys that move no view and through resizes,
+  -- until a key moves the view. Where Neovim cuts the rows a reveal asks for
+  -- (a window too short for them and the cursor line, a large 'scrolloff'), it
+  -- cuts them the same way each time: one more WinScrolled, never a loop.
+  local hidden = {}
+  local function short_at_top(id)
+    if vim.fn.line("w0", id) ~= 1 then return false end
+    local tf = vim.api.nvim_win_call(id, vim.fn.winsaveview).topfill
+    return tf < require("jupynvim.notebook.render").fill_above(buf, 1)
+  end
   vim.api.nvim_create_autocmd("WinScrolled", {
     group = resize_group,
     callback = function()
+      for w, ev in pairs(vim.v.event or {}) do
+        local id = tonumber(w)
+        if id and vim.api.nvim_win_is_valid(id) and vim.api.nvim_win_get_buf(id) == buf then
+          local moved = ev.topline ~= 0 or ev.topfill ~= 0
+          local want
+          if (ev.width or 0) ~= 0 or (ev.height or 0) ~= 0 then
+            -- a resize (no key scrolls a window and sizes it)
+            want = not hidden[id]
+          elseif last_key_scrolled then
+            if moved then hidden[id] = short_at_top(id) or nil end
+          elseif moved then
+            hidden[id] = nil
+            want = true
+          end
+          -- line("w0") is a fast path: a view away from the top needs no count
+          -- of the rows and no look at its view
+          if want and vim.fn.line("w0", id) == 1 then
+            M.reveal_first_border(buf, id, true)
+          end
+        end
+      end
       local st = state[buf]
       if not st or st.mode ~= "edit" then return end
       local cur = vim.api.nvim_get_current_win()
@@ -942,6 +1331,19 @@ function M.attach(buf, api)
           st.dragged[id] = vim.api.nvim_win_get_cursor(id)
         end
       end
+    end,
+  })
+  -- A notebook shown again in a window (:e #, :bnext, <C-^>, a buffer picker)
+  -- gets the cursor of its last visit back, not the rows above line 1: shown at
+  -- line 1, it gets them back as on open, before the redraw. (On open the
+  -- rows are not drawn yet; the first render takes the view to them.)
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    group = resize_group,
+    buffer = buf,
+    callback = function()
+      local win = vim.api.nvim_get_current_win()
+      if vim.api.nvim_win_get_buf(win) ~= buf then return end
+      if vim.fn.line("w0", win) == 1 then M.reveal_first_border(buf, win, true) end
     end,
   })
   vim.api.nvim_create_autocmd(
@@ -981,17 +1383,11 @@ function M.attach(buf, api)
     end,
   })
 
-  M.enter_command(buf)
-  -- the first cell's top border is a virt line ABOVE buffer line 1: pull
-  -- it into view on open
-  vim.schedule(function()
-    local win = vim.fn.bufwinid(buf)
-    if win ~= -1 and vim.api.nvim_win_get_cursor(win)[1] <= 3 then
-      vim.api.nvim_win_call(win, function()
-        pcall(vim.fn.winrestview, { topline = 1, topfill = 5 })
-      end)
-    end
-  end)
+  -- the first cell's top border is a virt line ABOVE buffer line 1: the first
+  -- render, which draws it, takes a view on line 1 to it (render.lua,
+  -- follow_fill), so the open shows it with no reveal of its own. The open
+  -- renders the notebook and paints it once its frames exist.
+  M.enter_command(buf, { redraw = false })
 end
 
 function M.setup_hl()

@@ -73,7 +73,8 @@ for i, t in ipairs(M.TOKENS) do
 end
 
 M._stats = {
-  derives = 0, skipped_same = 0, queries = 0, held = 0, answers = 0, forwarded = 0, fallbacks = 0, events = 0, last_ms = nil,
+  derives = 0, skipped_same = 0, queries = 0, held = 0, answers = 0, forwarded = 0, fallbacks = 0, events = 0, limits = 0,
+  last_ms = nil,
 }
 local stats = M._stats
 
@@ -548,13 +549,16 @@ M._fence_limit_ms = 30000
 -- then comes after the window has ended, reaches Neovim's own handler (the
 -- bug the window exists to prevent). So the question is asked behind a fence
 -- of image.lua's (status_fence): its marker is written first, and the status
--- answers read before it is answered are not ours. Returns passed, owed (see
--- there), or nothing when no frame can be in flight (the module is not
--- loaded). A seam for the tests.
+-- answers read before it is answered are not ours. Asked with `always`: the
+-- marker is written whatever is in flight, so that the limit counts from when
+-- the terminal reached the question however much was written before it (an
+-- upload on a slow link, a screen redraw), not only the frames' requests.
+-- Returns passed, owed (see there), or nothing when no frame can be in flight
+-- (the module is not loaded). A seam for the tests.
 function M._fence()
   local img = package.loaded["jupynvim.notebook.image"]
   if type(img) ~= "table" or type(img.status_fence) ~= "function" then return nil end
-  local ok, passed, owed = pcall(img.status_fence)
+  local ok, passed, owed = pcall(img.status_fence, { always = true })
   if ok and type(passed) == "function" then return passed, tonumber(owed) or 0 end
 end
 
@@ -734,6 +738,7 @@ end
 -- unanswered, the window ends and the canvas falls back.
 local function arm_limit()
   local limit = M._osc_timeout_ms
+  stats.limits = stats.limits + 1
   arm(limit, function()
     -- The terminal has not read what was written before our question yet
     -- (frames in flight, see M._fence): it cannot have answered, and its

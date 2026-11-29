@@ -3,7 +3,7 @@
 the child wrote into a vt.Terminal and answers the child as Ghostty would, in a process of its own.
 
     live.py --rec DIR --size CxR --cell WxH --pad N --profile ghostty-1.4.0|ghostty-1.3.1|kitty
-            --hop tmux|tmux-off|none
+            --hop tmux|tmux-off|none [--answers ghostty|ghostty-noxtv|plain] [--xtversion NAME]
 
 The relay starts it with LiveClient (below) and talks to it in JSON lines, ASCII, one object per
 line. The relay sends
@@ -13,7 +13,9 @@ line. The relay sends
     {"e":"blob","key":[CH,START,ORDINAL],"file":"blobs/NNNNNN.bin"|null,"err":null|TEXT}
             the media the tap read for one APC (the bytes are in <rec>/<file>); it comes before the
             data line of the chunk that holds the APC
-    {"e":"resize","cols":C,"rows":R}
+    {"e":"resize","cols":C,"rows":R[,"cell":[W,H]]}
+            the new grid, and with a cell (a font size change) the new cell the render and the
+            placements are measured in from then on
     {"e":"reattach"}
     {"e":"mark","seq":S}
     {"e":"end","t":T}
@@ -31,8 +33,8 @@ relay is gone) it exits 3 with no report and no error line. An exception sends o
 exits 1. The worker ignores SIGINT and SIGHUP and runs in a session of its own, so a terminal's
 signals do not reach it; the relay stops it by its pid only.
 
-Not meant to be run by hand: tests/vkitty_spec.py drives it (relay/live_protocol) and the relay
-starts it.
+Not meant to be run by hand: tests/spec/vkitty/vkitty_spec.py drives it (relay/live_protocol) and
+the relay starts it.
 """
 import sys
 
@@ -67,10 +69,12 @@ def _send(fd, obj):
         view = view[os.write(fd, view):]
 
 
-def worker(rec, cols, rows, cell, pad, profile, hop, inp=0, out=1):
+def worker(rec, cols, rows, cell, pad, profile, hop, inp=0, out=1, answers="ghostty",
+           xtversion=None):
     """Replay the lines of the relay into one terminal, answering on out. Returns the exit status:
     0 after the end line, 3 when the input ends before it, 1 after an error (one error line
-    sent)."""
+    sent). answers is what the terminal answers (vt.ANSWERS), xtversion the name it answers
+    XTVERSION with (None for the profile's own)."""
     files = {}
     last_t = None
     try:
@@ -83,7 +87,7 @@ def worker(rec, cols, rows, cell, pad, profile, hop, inp=0, out=1):
             _send(out, {"r": "resp", "b64": base64.b64encode(data).decode("ascii")})
 
         term = vt.Terminal(cols, rows, cell=cell, pad=pad, profile=profile, hop=hop,
-                           respond=respond)
+                           respond=respond, answers=answers, xtversion=xtversion)
         term.media = RecordedMedia({}, warnings=term.warnings)
         with os.fdopen(inp, "rb", buffering=1 << 16, closefd=False) as lines:
             for raw in lines:
@@ -109,7 +113,7 @@ def worker(rec, cols, rows, cell, pad, profile, hop, inp=0, out=1):
                             payload = fh.read()
                     term.media.index[tuple(frame["key"])] = (payload, frame.get("err"))
                 elif kind == "resize":
-                    term.resize(frame["cols"], frame["rows"])
+                    term.resize(frame["cols"], frame["rows"], cell=frame.get("cell"))
                 elif kind == "reattach":
                     term.reattach()
                 elif kind == "mark":
@@ -144,7 +148,7 @@ def _size(text):
 def main(argv=None):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    from vkitty import kgp
+    from vkitty import kgp, vt
     parser = argparse.ArgumentParser(prog="live.py", description="the live terminal of relay.py")
     parser.add_argument("--rec", required=True, help="the recording folder")
     parser.add_argument("--size", type=_size, required=True, help="CxR")
@@ -152,9 +156,12 @@ def main(argv=None):
     parser.add_argument("--pad", type=int, default=4)
     parser.add_argument("--profile", required=True, choices=kgp.PROFILES)
     parser.add_argument("--hop", required=True, choices=("tmux", "tmux-off", "none"))
+    parser.add_argument("--answers", default="ghostty", choices=vt.ANSWERS)
+    parser.add_argument("--xtversion", default=None)
     ns = parser.parse_args(argv)
     cols, rows = ns.size
-    return worker(os.path.abspath(ns.rec), cols, rows, ns.cell, ns.pad, ns.profile, ns.hop)
+    return worker(os.path.abspath(ns.rec), cols, rows, ns.cell, ns.pad, ns.profile, ns.hop,
+                  answers=ns.answers, xtversion=ns.xtversion)
 
 
 class LiveClient:
@@ -163,12 +170,15 @@ class LiveClient:
     does not take yet wait in a queue that flush() writes when the pipe is writable again, so the
     relay never blocks on the worker. Only self.proc is ever signalled."""
 
-    def __init__(self, rec, cols, rows, cell, pad, profile, hop):
+    def __init__(self, rec, cols, rows, cell, pad, profile, hop, answers="ghostty",
+                 xtversion=None):
+        argv = [sys.executable, "-I", "-B", LIVE_PY, "--rec", rec, "--size", "%dx%d" % (cols, rows),
+                "--cell", "%dx%d" % tuple(cell), "--pad", str(pad), "--profile", profile,
+                "--hop", hop, "--answers", answers]
+        if xtversion is not None:
+            argv += ["--xtversion", xtversion]
         self.proc = subprocess.Popen(
-            [sys.executable, "-I", "-B", LIVE_PY, "--rec", rec, "--size", "%dx%d" % (cols, rows),
-             "--cell", "%dx%d" % tuple(cell), "--pad", str(pad), "--profile", profile,
-             "--hop", hop],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True, bufsize=0)
         self.pid = self.proc.pid
         self.out_fd = self.proc.stdin.fileno()     # the worker's input (we write)
@@ -203,8 +213,12 @@ class LiveClient:
     def blob(self, key, file, err):
         self._append(_line({"e": "blob", "key": list(key), "file": file, "err": err}))
 
-    def resize(self, cols, rows):
-        self._append(_line({"e": "resize", "cols": cols, "rows": rows}))
+    def resize(self, cols, rows, cell=None):
+        """A resize line; a font size change (the relay's ctl `cell`) carries the new cell."""
+        frame = {"e": "resize", "cols": cols, "rows": rows}
+        if cell is not None:
+            frame["cell"] = [cell[0], cell[1]]
+        self._append(_line(frame))
 
     def reattach(self):
         self._append(_line({"e": "reattach"}))

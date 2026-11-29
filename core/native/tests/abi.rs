@@ -10,7 +10,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use jupynvim::abi::*;
+use jupynvim::runtime::abi::*;
 use jupynvim::*;
 
 #[path = "support/minijson.rs"]
@@ -119,9 +119,9 @@ fn poll_n(ctx: *mut JnvCtx, n: usize) -> Vec<JnvDone> {
 }
 
 #[test]
-fn abi_version_is_one_two() {
+fn abi_version_is_one_six() {
     let _l = start();
-    assert_eq!(jnv_abi_version(), 0x0001_0002);
+    assert_eq!(jnv_abi_version(), 0x0001_0006);
     assert_eq!(jnv_abi_version() >> 16, ABI_MAJOR);
     assert_eq!(jnv_abi_version() & 0xffff, ABI_MINOR);
 }
@@ -176,6 +176,10 @@ fn kind_supported_answers_for_every_diagnostic_kind() {
     for k in [0, 8, 0x00ff, 0x0100, 0x0700, u32::MAX] {
         assert_eq!(jnv_kind_supported(k), 0, "kind {k}");
     }
+    // The web kinds are completion kinds, never pool jobs.
+    for k in [KIND_WEB, KIND_WEB_EVENT] {
+        assert_eq!(jnv_kind_supported(k), 0, "kind {k}");
+    }
 }
 
 #[test]
@@ -196,8 +200,32 @@ fn kind_supported_answers_for_the_math_kinds() {
     for k in [KIND_MATH, KIND_MATH_CELL] {
         assert_eq!(jnv_kind_supported(k), 1, "kind {k}");
     }
-    assert_eq!((KIND_MATH, KIND_MATH_CELL), (0x0900, 0x0901));
-    for k in [0x08ff, 0x0902, 0x0900 + 0x10000] {
+    assert_eq!((KIND_MATH, KIND_MATH_CELL), (0x0a00, 0x0a01));
+    for k in [0x09ff, 0x0a02, 0x0a00 + 0x10000] {
+        assert_eq!(jnv_kind_supported(k), 0, "kind {k}");
+    }
+}
+
+#[test]
+fn kind_supported_answers_for_the_image_kinds() {
+    let _l = start();
+    for k in [
+        KIND_IMAGE_PROBE,
+        KIND_IMAGE_PREPARE,
+        KIND_IMAGE_UNLINK,
+        KIND_IMAGE_QUERY,
+        KIND_TMUX_WRAP,
+        KIND_TTY_SIZE,
+        KIND_B64_ENCODE,
+        KIND_IMAGE_SHM_STAT,
+        KIND_DISPLAY_SCALE,
+        KIND_FONT_DIR,
+    ] {
+        assert_eq!(jnv_kind_supported(k), 1, "kind {k}");
+    }
+    assert_eq!((KIND_IMAGE_PROBE, KIND_B64_ENCODE), (0x0500, 0x0506));
+    assert_eq!((KIND_IMAGE_SHM_STAT, KIND_DISPLAY_SCALE, KIND_FONT_DIR), (0x0507, 0x0508, 0x0509));
+    for k in [0x04ff, 0x050a, 0x0500 + 0x10000] {
         assert_eq!(jnv_kind_supported(k), 0, "kind {k}");
     }
 }
@@ -331,6 +359,50 @@ fn every_export_taking_a_ctx_accepts_null() {
         let mut done = [JnvDone { job: 0, kind: 0, status: -1, result: null_mut() }; 4];
         assert_eq!(jnv_poll(ctx, done.as_mut_ptr(), done.len()), 0);
         assert_eq!(done[0].status, -1, "nothing written");
+        let text = b"helper=/x\nhello={}\n";
+        assert_eq!(jnv_web_config(ctx, text.as_ptr() as *const c_char, text.len()), EINVAL);
+        let mut job = 0u64;
+        assert_eq!(jnv_web_send(ctx, WEB_RENDER, 0, 0, null(), 0, null(), 0, &mut job), EINVAL);
+        assert_eq!(job, 0);
+        let mut out: *mut JnvBuf = 1 as *mut JnvBuf;
+        assert_eq!(jnv_web_frame(ctx, 1, &mut out), EINVAL);
+        assert!(out.is_null(), "out is set to NULL first");
+        out = 1 as *mut JnvBuf;
+        assert_eq!(jnv_web_state(ctx, &mut out), EINVAL);
+        assert!(out.is_null(), "out is set to NULL first");
+        assert_eq!(jnv_web_stop(ctx), EINVAL);
+    }
+}
+
+#[test]
+fn a_fresh_context_has_an_unconfigured_web_client() {
+    let _l = start();
+    let ctx = open(1);
+    unsafe {
+        let mut out: *mut JnvBuf = null_mut();
+        assert_eq!(jnv_web_state(ctx, &mut out), OK);
+        let s = take_text(out);
+        assert!(s.contains("\"state\":\"unconfigured\""), "{s}");
+        let mut job = 0u64;
+        let h = b"{\"width\":10}";
+        assert_eq!(jnv_web_send(ctx, WEB_RENDER, 0, 0, h.as_ptr() as *const c_char, h.len(), null(), 0, &mut job), EINVAL);
+        assert_eq!(job, 0);
+        let mut out: *mut JnvBuf = null_mut();
+        assert_eq!(jnv_web_frame(ctx, 1, &mut out), ENOJOB);
+        assert!(out.is_null());
+        assert_eq!(jnv_web_stop(ctx), OK);
+        // A web job id the context never gave is unknown to the pool and
+        // to the web client alike.
+        assert_eq!(jnv_cancel(ctx, 77), ENOJOB);
+        // A config never starts anything: state stopped, no pid, and a
+        // helper that does not exist is never looked at.
+        let t = b"helper=/nonexistent/jupynvim-web\nhello={\"want\":\"x\"}\n";
+        assert_eq!(jnv_web_config(ctx, t.as_ptr() as *const c_char, t.len()), OK);
+        let mut out: *mut JnvBuf = null_mut();
+        assert_eq!(jnv_web_state(ctx, &mut out), OK);
+        let s = take_text(out);
+        assert!(s.contains("\"state\":\"stopped\"") && s.contains("\"pid\":null"), "{s}");
+        jnv_close(ctx);
     }
 }
 
@@ -789,4 +861,136 @@ fn a_palette_derived_with_set_becomes_the_one_readable_uses() {
     let (_, out) = call(ctx, KIND_PALETTE_READABLE, b"#808080 #ffffff 3.0");
     assert_eq!(unsafe { take_text(out) }, "#808080\n");
     unsafe { jnv_close(ctx) };
+}
+
+/// `jnv_frames_next` as a C caller reads it: the status and the payload's
+/// bytes copied out (None for status 0 or less), with *ptr and *len checked
+/// against the status first.
+unsafe fn next_frame(f: *mut jupynvim::rpc::Frames) -> (i32, Option<Vec<u8>>) {
+    let mut p: *const u8 = std::ptr::NonNull::dangling().as_ptr();
+    let mut n: usize = 99;
+    let st = jnv_frames_next(f, &mut p, &mut n);
+    match st {
+        1 => {
+            assert!(!p.is_null(), "a payload's pointer is never NULL, a frame of 0 bytes included");
+            (st, Some(std::slice::from_raw_parts(p, n).to_vec()))
+        }
+        0 => {
+            assert!(p.is_null() && n == 0, "no frame: *ptr NULL and *len 0, got {p:?} and {n}");
+            (st, None)
+        }
+        _ => (st, None),
+    }
+}
+
+fn push_frames(f: *mut jupynvim::rpc::Frames, data: &[u8]) -> i32 {
+    unsafe { jnv_frames_push(f, data.as_ptr() as *const c_char, data.len()) }
+}
+
+fn framed(payloads: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for p in payloads {
+        out.extend_from_slice(&(p.len() as u32).to_be_bytes());
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+#[test]
+fn the_frame_reader_exports_read_frames_across_pushes() {
+    let _l = start();
+    let f = jnv_frames_new();
+    assert!(!f.is_null());
+    unsafe {
+        assert_eq!(next_frame(f), (0, None), "nothing pushed");
+        let stream = framed(&[b"hello", b"", b"world!!"]);
+        // a push cut inside the first header, inside a payload and at a frame's end
+        let (a, rest) = stream.split_at(2);
+        assert_eq!(push_frames(f, a), 0);
+        assert_eq!(next_frame(f), (0, None));
+        let (b, rest) = rest.split_at(5);
+        assert_eq!(push_frames(f, b), 0);
+        assert_eq!(next_frame(f), (0, None), "the payload is not all here");
+        let (c, d) = rest.split_at(2 + 2);
+        assert_eq!(push_frames(f, c), 0);
+        assert_eq!(next_frame(f), (1, Some(b"hello".to_vec())));
+        assert_eq!(next_frame(f), (0, None), "the second header is not all here");
+        assert_eq!(push_frames(f, d), 0);
+        assert_eq!(next_frame(f), (1, Some(Vec::new())), "a frame of 0 bytes is a frame");
+        assert_eq!(next_frame(f), (1, Some(b"world!!".to_vec())));
+        assert_eq!(next_frame(f), (0, None));
+        // an empty push and a NULL push of length 0 add nothing and are not errors
+        assert_eq!(push_frames(f, b""), 0);
+        assert_eq!(jnv_frames_push(f, null(), 0), 0);
+        assert_eq!(next_frame(f), (0, None));
+        jnv_frames_free(f);
+    }
+}
+
+#[test]
+fn a_frame_payload_stays_valid_until_the_next_push_or_next() {
+    let _l = start();
+    let f = jnv_frames_new();
+    unsafe {
+        assert_eq!(push_frames(f, &framed(&[b"first payload", b"second"])), 0);
+        let mut p: *const u8 = null();
+        let mut n = 0usize;
+        assert_eq!(jnv_frames_next(f, &mut p, &mut n), 1);
+        // the bytes are there as often as they are read before the next call
+        for _ in 0..3 {
+            assert_eq!(std::slice::from_raw_parts(p, n), b"first payload");
+        }
+        assert_eq!(jnv_frames_next(f, &mut p, &mut n), 1);
+        assert_eq!(std::slice::from_raw_parts(p, n), b"second");
+        jnv_frames_free(f);
+    }
+}
+
+#[test]
+fn the_frame_reader_exports_answer_for_null() {
+    let _l = start();
+    unsafe {
+        let nf: *mut jupynvim::rpc::Frames = null_mut();
+        let mut p: *const u8 = std::ptr::NonNull::dangling().as_ptr();
+        let mut n = 7usize;
+        assert_eq!(jnv_frames_push(nf, b"abcd".as_ptr() as *const c_char, 4), -1, "a NULL reader");
+        assert_eq!(jnv_frames_push(nf, null(), 0), -1, "a NULL reader and no bytes");
+        assert_eq!(jnv_frames_next(nf, &mut p, &mut n), -1, "a NULL reader");
+        jnv_frames_free(nf);
+        let f = jnv_frames_new();
+        assert!(!f.is_null());
+        assert_eq!(jnv_frames_push(f, null(), 4), -1, "NULL data with a length");
+        assert_eq!(push_frames(f, &framed(&[b"x"])), 0);
+        assert_eq!(jnv_frames_next(f, null_mut(), &mut n), -1, "a NULL ptr");
+        assert_eq!(jnv_frames_next(f, &mut p, null_mut()), -1, "a NULL len");
+        assert_eq!(jnv_frames_next(f, null_mut(), null_mut()), -1, "both NULL");
+        assert_eq!(next_frame(f), (1, Some(b"x".to_vec())), "the refusals took nothing from the reader");
+        jnv_frames_free(f);
+    }
+}
+
+#[test]
+fn a_frame_of_eight_megabytes_in_reads_of_every_size_through_the_exports() {
+    let _l = start();
+    let payload: Vec<u8> = (0..(8usize << 20)).map(|i| (i * 31 % 251) as u8).collect();
+    let stream = framed(&[&payload, b"after"]);
+    for chunk in [1usize << 20, 64 * 1024, 4096] {
+        let f = jnv_frames_new();
+        let mut got = Vec::new();
+        unsafe {
+            for piece in stream.chunks(chunk) {
+                assert_eq!(push_frames(f, piece), 0);
+                loop {
+                    match next_frame(f) {
+                        (1, Some(p)) => got.push(p),
+                        (0, None) => break,
+                        other => panic!("status {:?}", other.0),
+                    }
+                }
+            }
+            jnv_frames_free(f);
+        }
+        assert_eq!(got.len(), 2, "chunk of {chunk} B");
+        assert!(got[0] == payload && got[1] == b"after", "chunk of {chunk} B");
+    }
 }

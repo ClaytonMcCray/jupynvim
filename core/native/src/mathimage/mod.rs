@@ -36,7 +36,7 @@ pub mod wire;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::jobs::{JobCx, JobErr};
+use crate::runtime::jobs::{JobCx, JobErr};
 
 /// Bytes of one formula.
 pub const MAX_TEX: usize = 16 * 1024;
@@ -315,7 +315,7 @@ mod tests {
     fn a_set_cancel_flag_stops_the_pipeline() {
         let set = AtomicBool::new(true);
         assert_eq!(typeset(&request("", "x^2"), &set), Err(MathErr::Cancelled));
-        let cx = JobCx { cancel: &set };
+        let cx = JobCx { cancel: &set, on_worker: false, shm: None };
         let req = b"JNM 1\nfg #c0caf5\ncell 14 30\nscale 1\nmax 100 60\npre 0\ntex 3\n\nx^2";
         assert_eq!(run_typeset(req, &cx), Err(JobErr::Cancelled));
     }
@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn run_typeset_formats_the_response() {
         let never = AtomicBool::new(false);
-        let cx = JobCx { cancel: &never };
+        let cx = JobCx { cancel: &never, on_worker: false, shm: None };
         let req = b"JNM 1\nfg #c0caf5\ncell 14 30\nscale 1\nmax 100 60\npre 0\ntex 3\n\nx^2";
         let out = run_typeset(req, &cx).unwrap();
         assert!(out.starts_with(b"JNM 1\nsize "), "{}", String::from_utf8_lossy(&out));

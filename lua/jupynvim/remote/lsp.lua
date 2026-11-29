@@ -207,7 +207,8 @@ local function ensure_provisioned(alias, cmd, cb)
       if err then
         -- run RPC itself failed (old backend without `run`, dead client, ...)
         step(cache_key, "probe", "run RPC error: " .. tostring(err))
-        vim.notify("jupynvim: LSP probe failed on " .. alias .. ": " .. tostring(err), vim.log.levels.WARN)
+        require("jupynvim")._call_failed(alias, "LSP probe", err, client, {
+          line = "jupynvim: LSP probe failed on " .. alias .. ": " .. tostring(err), level = vim.log.levels.WARN })
         return cb(nil)  -- not cached: retried on next open
       end
       local abs = (res and tonumber(res.code) == 0)
@@ -221,8 +222,8 @@ local function ensure_provisioned(alias, cmd, cb)
       step(cache_key, "probe", "not on PATH (code=" .. tostring(res and res.code) .. ")")
       if after_install then
         step(cache_key, "install", "completed but binary still not found")
-        vim.notify(("jupynvim: '%s' installed but not found on %s PATH"):format(bin, alias),
-          vim.log.levels.ERROR)
+        local line = ("jupynvim: '%s' installed but not found on %s PATH"):format(bin, alias)
+        J._notice(vim.log.levels.ERROR, line, ("jupynvim: %s not found on %s"):format(bin, alias), line)
         provisioned[cache_key] = false
         return cb(nil)
       end
@@ -238,8 +239,8 @@ local function ensure_provisioned(alias, cmd, cb)
       end
       if type(recipe) == "string" then recipe = { "sh", "-lc", recipe } end
       step(cache_key, "install", "running...")
-      vim.notify(("jupynvim: installing LSP '%s' on %s (one-time, in background)..."):format(bin, alias),
-        vim.log.levels.INFO)
+      local installing = ("jupynvim: installing LSP '%s' on %s (one-time, in background)..."):format(bin, alias)
+      J._notice(vim.log.levels.INFO, installing, ("jupynvim: installing LSP on %s ..."):format(alias), installing)
       client:call("run", { argv = recipe }, function(ierr, ires)
         if ierr or not ires or tonumber(ires.code) ~= 0 then
           local why = (ires and ires.stderr) or tostring(ierr)
@@ -257,6 +258,7 @@ local function ensure_provisioned(alias, cmd, cb)
   end
   resolve(false)
 end
+M._ensure_provisioned = ensure_provisioned   -- for the tests
 
 -- ── URI rewriting (jupynvim://<alias>  <->  file://) ───────────────────────
 
@@ -431,6 +433,9 @@ local function find_remote_root(alias, start_dir, markers, cb)
   end)
 end
 
+-- the root of a remote notebook's language server, found the same way (lsp/root.lua)
+M.find_root = find_remote_root
+
 -- Start (or reuse) one server `spec` for `buf` rooted under `path`'s project.
 -- Fully async (provision -> root-find -> lsp_start are all background RPCs);
 -- the editor never blocks while a server installs or spawns. Concurrent
@@ -474,7 +479,8 @@ local function start_one(buf, alias, path, spec)
        local sok, serr = pcall(function()
         if err or not res or not res.lsp_id then
           step(skey, "state", "lsp_start FAILED: " .. tostring(err))
-          vim.notify("jupynvim: lsp_start " .. spec.name .. " failed: " .. tostring(err), vim.log.levels.ERROR)
+          require("jupynvim")._call_failed(alias, "lsp_start", err, client, {
+            line = "jupynvim: lsp_start " .. spec.name .. " failed: " .. tostring(err) })
           servers[key] = nil
           return
         end

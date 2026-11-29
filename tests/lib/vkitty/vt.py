@@ -92,6 +92,23 @@ HOP_TMUX = "tmux"     # behind tmux 3.5a: passthrough unwrapped by tmux's rules,
 # tokenizer, the UTF-8 rule, the VT queries tmux answers) with `passthrough` false.
 HOP_TMUX_OFF = "tmux-off"
 
+# What the terminal answers (Terminal(answers=), relay.py --respond): "ghostty" everything the model
+# knows (DSR, DA1, DA2, XTVERSION and the Kitty graphics commands); "ghostty-noxtv" the same without
+# XTVERSION (a Kitty terminal behind a link that eats it, as under mosh); "plain" a terminal with no
+# graphics: DSR and DA1 only, every APC dropped, XTVERSION and DA2 unanswered. Terminal(xtversion=)
+# names the terminal in its XTVERSION answer (relay.py --xtversion): "ghostty" answers it with that
+# text in place of the profile's own, and "plain", which answers none, answers it too, so a terminal
+# with no graphics can name itself (xterm, iTerm2); "ghostty-noxtv" never answers it.
+ANSWERS_GHOSTTY = "ghostty"
+ANSWERS_NOXTV = "ghostty-noxtv"
+ANSWERS_PLAIN = "plain"
+ANSWERS = (ANSWERS_GHOSTTY, ANSWERS_NOXTV, ANSWERS_PLAIN)
+XTVERSION_NAME_MAX = 200    # the longest name Terminal(xtversion=) takes
+# XTVERSION (CSI > q) answers by profile: ESC P > | TEXT ESC \ (Ghostty's `ghostty VERSION`, kitty's
+# `kitty(VERSION)`). Only without a hop through tmux, which answers XTVERSION itself.
+XTVERSION_TEXT = {"ghostty-1.4.0": "ghostty 1.4.0", "ghostty-1.3.1": "ghostty 1.3.1",
+                  "kitty": "kitty(0.42.2)"}
+
 _GB_EXT_PICT = _widths.GB_INDEX["extended_pictographic"]
 _DEFAULT_TABSTOP_INTERVAL = 8
 _WIDE_TAIL, _WIDE_NARROW, _WIDE_HEAD, _WIDE_SPACER_HEAD = 0, 1, 2, 3
@@ -184,13 +201,32 @@ class Terminal:
     hop says what sits between the program and the terminal. Under "tmux" the outer stream's UTF-8
     is decoded as tmux 3.5a decodes it and passthrough bodies follow tmux's rules (the size
     limit, the 5 s timer, what reaches the terminal); under "none" Ghostty's rules apply.
+
+    tmux_libc names the C library of the host that runs the tmux of a hop "tmux" stream: "darwin"
+    (the default; macOS's mbtowc rejects a character above U+10FFFF, so tmux prints nothing for
+    it) or "glibc" (Linux: tmux keeps F4 90..BF 80..BF 80..BF and the terminal shows it as four
+    U+FFFD). It changes nothing under hop "none"; any other value is an error.
     """
 
     def __init__(self, cols, rows, *, cell=(13, 33), pad=4, profile="ghostty-1.3.1", hop="none",
                  media=None, tmpdir=None, storage_limit=320_000_000, respond=None, clock=None,
-                 grapheme_cluster=True):
+                 grapheme_cluster=True, tmux_libc="darwin", answers=ANSWERS_GHOSTTY,
+                 xtversion=None):
         if hop not in (HOP_NONE, HOP_TMUX, HOP_TMUX_OFF):
             raise ValueError("hop must be none, tmux or tmux-off, not %r" % (hop,))
+        if tmux_libc not in ("darwin", "glibc"):
+            raise ValueError("tmux_libc must be darwin or glibc, not %r" % (tmux_libc,))
+        if answers not in ANSWERS:
+            raise ValueError("answers must be one of %s, not %r" % (", ".join(ANSWERS), answers))
+        if xtversion is not None:
+            if answers == ANSWERS_NOXTV:
+                raise ValueError("a terminal that answers no XTVERSION has no name to answer with")
+            if (not xtversion or len(xtversion) > XTVERSION_NAME_MAX
+                    or not all(" " <= c <= "~" for c in xtversion)):
+                raise ValueError("an XTVERSION name is 1 to %d printable ASCII characters, not %r"
+                                 % (XTVERSION_NAME_MAX, xtversion))
+        self.xtversion = xtversion
+        self.tmux_libc = tmux_libc
         if cols < 1 or rows < 1:
             raise ValueError("a terminal needs at least 1 column and 1 row")
         self.cols = int(cols)
@@ -207,6 +243,7 @@ class Terminal:
         self.tmpdir = tmpdir
         self.storage_limit = storage_limit
         self.respond = respond
+        self.answers = answers
         self.clock = clock
         self.styles = _style.StyleTable()
         self.warnings = []
@@ -230,7 +267,9 @@ class Terminal:
         self._tokenizers = {}
         self._offsets = {}
         self._tk_seen = {}
-        self._apc_handler = self._graphics_apc   # the Kitty graphics layer (kgp)
+        self._in_body = False          # the token being handled came out of a passthrough body
+        # the Kitty graphics layer (kgp); a plain terminal has none: every APC is dropped
+        self._apc_handler = self._graphics_apc if answers != ANSWERS_PLAIN else None
         self._now = None               # the latest arrival time given to feed (animation time)
         self._dec = {}
         self._ansi = {}
@@ -291,8 +330,9 @@ class Terminal:
         def sink(tok, _ch=channel):
             self._on_token(tok, _ch)
         tk = _tokens.Tokenizer(sink, tmux_passthrough=(self.hop == HOP_TMUX),
-                               utf8=(_tokens.UTF8_TMUX if self.hop == HOP_TMUX
-                                     else _tokens.UTF8_GHOSTTY),
+                               utf8=(_tokens.UTF8_GHOSTTY if self.hop != HOP_TMUX
+                                     else _tokens.UTF8_TMUX_GLIBC if self.tmux_libc == "glibc"
+                                     else _tokens.UTF8_TMUX),
                                v14=_kgp.is_140(self.profile))
         self._tokenizers[channel] = tk
         # cuts, discards, warnings, splices already counted
@@ -331,12 +371,19 @@ class Terminal:
                 self.stats["tmux"]["ignored_dcs"] += 1
                 self.warnings.append("DCS tmux passthrough ignored (allow-passthrough off)")
             return
-        if tok.via_tmux and kind != APC:
+        # (a status request, CSI 5 n, is no other writer's: the editor wraps the one that follows
+        # each segment of a large upload, so that the terminal beyond tmux answers it, not tmux)
+        status_request = kind == CSI and tuple(tok.payload) == (b"5", b"", 0x6E)
+        if tok.via_tmux and kind != APC and not status_request:
             self.stats["tmux"]["body_other"] += 1
         if kind == PRINT:
             self._print_text(tok.payload)
         elif kind == CSI:
-            self._csi(*tok.payload)
+            self._in_body = tok.via_tmux
+            try:
+                self._csi(*tok.payload)
+            finally:
+                self._in_body = False
         elif kind == EXEC:
             self._execute(tok.payload)
         elif kind == ESC:
@@ -1270,6 +1317,8 @@ class Terminal:
             self._csi_private(params, final)
         elif inter == b">" and final == 0x63:       # > c: secondary device attributes
             self._device_attributes("secondary")
+        elif inter == b">" and final == 0x71:       # > q: XTVERSION
+            self._xtversion(params)
         elif inter == b"=" and final == 0x63:       # = c: tertiary device attributes
             self._device_attributes("tertiary")
         elif inter == b" " and final == 0x71:       # SP q: DECSCUSR
@@ -1468,8 +1517,23 @@ class Terminal:
         self.stats["vt_queries"] += 1
         if kind == "primary":
             self._respond_vt(b"\x1b[?62;22;52c")
-        elif kind == "secondary":
+        elif kind == "secondary" and self.answers != ANSWERS_PLAIN:
             self._respond_vt(b"\x1b[>1;10;0c")
+
+    def _xtversion(self, params):
+        """XTVERSION (CSI > q, or CSI > 0 q): Ghostty answers ESC P > | ghostty VERSION ESC \\ and
+        kitty ESC P > | kitty(VERSION) ESC \\. Counted as a VT query. Behind tmux (hop tmux) tmux
+        answers it itself, so the model sends none, as for DA and DSR; a terminal of the
+        `ghostty-noxtv` kind answers none at all, and a `plain` one only when it was given a
+        name (`xtversion`), which also replaces the profile's own text."""
+        self.stats["vt_queries"] += 1
+        if params not in (b"", b"0") or self.answers == ANSWERS_NOXTV:
+            return
+        if self.answers == ANSWERS_PLAIN and self.xtversion is None:
+            return
+        text = self.xtversion if self.xtversion is not None else XTVERSION_TEXT.get(self.profile)
+        if text is not None:
+            self._respond_vt(b"\x1bP>|" + text.encode("ascii") + b"\x1b\\")
 
     def _device_status(self, request, question):
         """A device status report (stream_handler.zig deviceStatusReport). CSI 5 n answers
@@ -1479,21 +1543,26 @@ class Terminal:
         if question:
             return
         if request == 5:
-            self._respond_vt(b"\x1b[0n")
+            self._respond_vt(b"\x1b[0n", passthrough=True)
         elif request == 6:
             sc = self.active
             row = max(0, sc.y - self.top) if self._dec.get(6, False) else sc.y
-            self._respond_vt(("\x1b[%d;%dR" % (row + 1, sc.x + 1)).encode("ascii"))
+            self._respond_vt(("\x1b[%d;%dR" % (row + 1, sc.x + 1)).encode("ascii"),
+                             passthrough=True)
 
     def _respond(self, data):
         self.responses.append(data)
         if self.respond is not None:
             self.respond(data)
 
-    def _respond_vt(self, data):
+    def _respond_vt(self, data, passthrough=False):
         """An answer to a VT query. Behind tmux (hop tmux) tmux answers these itself, so the model
-        sends none; without tmux the answer is the terminal's own."""
-        if self.hop == HOP_TMUX:
+        sends none; without tmux the answer is the terminal's own. The one exception is a device
+        status report (passthrough=True) that came out of a passthrough body: tmux 3.5a hands the
+        pane the outer terminal's answer to that one, so the terminal answers it. The answers to a
+        DA1, a DA2 and an XTVERSION out of a body stay unanswered (tmux keeps them while its own
+        start-up queries are pending and hands them on afterwards: not modelled)."""
+        if self.hop == HOP_TMUX and not (passthrough and self._in_body):
             return
         self._respond(data)
 
@@ -1618,15 +1687,21 @@ class Terminal:
             if screen is not None:
                 screen.kitty = None
 
-    def resize(self, cols, rows):
-        """A resize event (Termio.resize, then Terminal.resize). Termio.resize turns synchronized
-        output off so that the resize shows at once, on every event, also one that keeps the grid
-        (Surface.resize mails the IO thread whenever the pixel size changes), which clears the 2026
-        flag. Terminal.resize returns for an unchanged grid; otherwise it resizes both screens
-        (_resize_screen). The primary screen reflows when wraparound is on: reflow is not modelled
-        (a known gap; nvim redraws), its columns are cut or extended as without reflow."""
+    def resize(self, cols, rows, cell=None):
+        """A resize event (Termio.resize, then Terminal.resize). A font size change gives the new
+        cell too (the grid changes with it, as the window's pixel area is kept): the cell is what
+        the render and the placements are measured in from then on, a placement with no columns
+        and rows included (Ghostty computes it from the cell at render time). Termio.resize turns
+        synchronized output off so that the resize shows at once, on every event, also one that
+        keeps the grid (Surface.resize mails the IO thread whenever the pixel size changes), which
+        clears the 2026 flag. Terminal.resize returns for an unchanged grid; otherwise it resizes
+        both screens (_resize_screen). The primary screen reflows when wraparound is on: reflow is
+        not modelled (a known gap; nvim redraws), its columns are cut or extended as without
+        reflow."""
         cols = int(cols)
         rows = int(rows)
+        if cell is not None:
+            self.cell = (int(cell[0]), int(cell[1]))
         self.sync = False
         self._dec[2026] = False
         if cols == self.cols and rows == self.rows:

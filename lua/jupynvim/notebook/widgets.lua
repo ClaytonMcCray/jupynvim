@@ -25,6 +25,11 @@
 -- at load time.
 
 local log = require("jupynvim.log")
+-- the records of an output's text (rows and their colors); the module needs neither
+-- the notebook module nor the library at load
+local OT = require("jupynvim.notebook.outtext")
+-- the image types an output can carry and the one that picks among them
+local Image = require("jupynvim.notebook.image")
 
 local W = {}
 
@@ -437,7 +442,6 @@ local CSS = { black = "000000", white = "ffffff", red = "ff0000", green = "00800
   cyan = "00ffff", magenta = "ff00ff", pink = "ffc0cb", brown = "a52a2a", lime = "00ff00",
   navy = "000080", teal = "008080", olive = "808000", maroon = "800000", silver = "c0c0c0",
   gold = "ffd700", lightgreen = "90ee90" }
-local IMAGE_MIMES = { "image/gif", "image/png", "image/jpeg" }
 local BLOCK_CLOSE = { p = true, div = true, li = true, tr = true, h1 = true, h2 = true, h3 = true,
   h4 = true, h5 = true, h6 = true }
 local ENTITY = { lt = "<", gt = ">", amp = "&", quot = '"', apos = "'", nbsp = "\194\160" }
@@ -462,18 +466,26 @@ local function empty() return { lines = {}, spans = {} } end
 -- one). A row that holds a data URI becomes the cell's marker for it (init.lua
 -- _text_row) here, at the leaf, so no box ever lines its columns up to the URI's
 -- width. Every block of text is made here, so none can slip one through (a
--- progress bar's one row takes the same rule).
-local function lines_block(lines)
+-- progress bar's one row takes the same rule). refs: optional, refs[k] the record
+-- reference of line k (below).
+local function lines_block(lines, refs)
   local text_row = notebook()._text_row
-  local rows = {}
-  for _, l in ipairs(lines) do
+  local rows, spans = {}, {}
+  for k, l in ipairs(lines) do
     if l:find("\n", 1, true) then
       for _, part in ipairs(vim.split(l, "\n", { plain = true })) do rows[#rows + 1] = (text_row(part)) end
     else
-      rows[#rows + 1] = (text_row(l))
+      local row, marker = text_row(l)
+      rows[#rows + 1] = row
+      -- A row that is a record's row (refs[k] = { rec, i }, from the output builder)
+      -- has the colors of that record: a span over the whole row whose 4th field is
+      -- the reference instead of a group name. The boxes move it with the text and cut
+      -- it where they cut the row; the cell resolves it (init.lua build, _resolve).
+      local ref = refs and refs[k]
+      if ref and not marker and #l > 0 then spans[#spans + 1] = { #rows, 0, #l, ref } end
     end
   end
-  return { lines = rows, spans = {} }
+  return { lines = rows, spans = spans }
 end
 local function leaf(s) return lines_block({ s }) end
 
@@ -1197,16 +1209,20 @@ local function render_child(ctx, ref, depth)
 end
 
 local function collect_images(ctx, id, j, o)
-  local data = o.data
-  if type(data) ~= "table" then return end
-  for _, m in ipairs(IMAGE_MIMES) do
-    local v = data[m]
-    if type(v) == "table" then v = table.concat(v, "") end
-    if type(v) == "string" and v ~= "" then
-      ctx.images[#ctx.images + 1] = { suffix = id .. "." .. j, b64 = v, mime = m }
-      return
-    end
+  local m, v = Image.first_image(o.data)
+  if not m then return end
+  local meta = type(o.metadata) == "table" and o.metadata[m] or nil
+  ctx.images[#ctx.images + 1] = { suffix = id .. "." .. j, src = v, mime = m,
+                                  meta = type(meta) == "table" and meta or nil }
+end
+
+-- Every row of a record appended to rows, and its reference to refs.
+local function record_rows(rec, rows, refs)
+  for i = 1, rec:n() do
+    rows[#rows + 1] = rec:row(i)
+    refs[#rows] = { rec = rec, i = i }
   end
+  return rows, refs
 end
 
 local function output_block(ctx, id, e, depth)
@@ -1222,10 +1238,10 @@ local function output_block(ctx, id, e, depth)
       if kind == "stream" and not ctx.images_only then
         -- cut the way a cell's stream is cut, before the text passes (init.lua
         -- _stream_rows): the marker row carries its hidden count to the cell's count
-        local rows, mark, hidden = nbm._stream_rows(as_str(o.text), ctx.cap,
-          function() return nbm._more_after(outs, j) end)
+        local rows, mark, hidden, refs = nbm._stream_rows(nil, ctx.cap,
+          function() return nbm._more_after(outs, j) end, o)
         if not (#rows == 1 and rows[1] == "" and not mark) then
-          local part = lines_block(rows)
+          local part = lines_block(rows, refs)
           if mark then part.hides = { [mark] = hidden } end
           parts[#parts + 1] = part
         end
@@ -1238,20 +1254,26 @@ local function output_block(ctx, id, e, depth)
           parts[#parts + 1] = nested
         elseif not ctx.images_only then
           local txt = nbm._result_text(o)
-          if txt ~= "" then parts[#parts + 1] = lines_block(vim.split(txt, "\n", { plain = true })) end
+          if txt ~= "" then
+            -- a widget shows every row of its text (no window): a full record
+            local rows, refs = record_rows(OT.get(o, "r", txt), {}, {})
+            parts[#parts + 1] = lines_block(rows, refs)
+          end
         end
         if ctx.images then collect_images(ctx, id, j, o) end
       elseif kind == "error" and not ctx.images_only then
-        local lines = {}
-        -- an evalue may span lines: lines_block gives each line its own row
+        local rows, refs = {}, {}
+        -- an evalue may span lines: the record gives each line its own row
         local msg = as_str(o.ename) .. ": " .. as_str(o.evalue)
-        if msg ~= ": " then lines[#lines + 1] = msg end
-        for _, tb in ipairs(list_of(o.traceback)) do
-          for _, l in ipairs(vim.split(nbm._strip_ansi(as_str(tb)), "\n", { plain = true })) do
-            lines[#lines + 1] = l
-          end
+        if msg ~= ": " then record_rows(OT.get(o, "m", msg), rows, refs) end
+        local tb = list_of(o.traceback)
+        if #tb > 0 then
+          -- the entries are one text, so a color that an entry leaves on goes on into the next
+          local entries = {}
+          for k, entry in ipairs(tb) do entries[k] = as_str(entry) end
+          record_rows(OT.get(o, "t", table.concat(entries, "\n")), rows, refs)
         end
-        if #lines > 0 then parts[#parts + 1] = lines_block(lines) end
+        if #rows > 0 then parts[#parts + 1] = lines_block(rows, refs) end
       end
     end
   end
@@ -1477,7 +1499,7 @@ function W.view_block(nb, cell, o, cap)
   return block
 end
 
--- The Output widget images under a view output, in order: { suffix, b64, mime }
+-- The Output widget images under a view output, in order: { suffix, src, mime, meta }
 -- (suffix is the model id and the 1-based index in its outputs). Cached per output
 -- table and widget revision of the cell: view_block fills the cache when the cell is
 -- built, and a walk of the images alone (no text) answers any other revision asked
@@ -1563,6 +1585,18 @@ function W.export(sid)
       end
     end
     local state = state_without_buffers(entry)
+    -- an Output widget's stream text in the notebook's form, not the one its store keeps
+    -- (notebook/outtext.lua model_text): the copy is made from the outputs that store knows
+    local outs = entry.name == OUTPUT_MODEL and nn(entry.state.outputs)
+    if type(outs) == "table" and type(state.outputs) == "table" then
+      local OT = require("jupynvim.notebook.outtext")
+      for j, o in ipairs(outs) do
+        local c = state.outputs[j]
+        if type(o) == "table" and type(c) == "table" and o.output_type == "stream" then
+          c.text = vim.deepcopy(OT.model_text(o))
+        end
+      end
+    end
     out[#out + 1] = {
       model_id = id, model_name = entry.name, model_module = entry.module,
       model_module_version = entry.version,
@@ -1591,8 +1625,11 @@ local function first_cell(nb, sess, model_id)
   return nil
 end
 
-local function send_failed(err)
-  vim.notify("jupynvim: widget message failed: " .. tostring(err), vim.log.levels.WARN)
+-- The rule of every failed notebook call: a line of the editor's own is shown
+-- as it is, anything else behind this message's words.
+local function send_failed(nb, cl, err)
+  require("jupynvim")._call_failed(nb.alias, "widget message", err, cl, {
+    line = "jupynvim: widget message failed: " .. tostring(err), level = vim.log.levels.WARN })
 end
 
 -- A frontend change to a model. It is applied at once, as an update event
@@ -1616,7 +1653,8 @@ function W.set(nb, model_id, state, opts)
   bump(entry)
   touch(nb.session_id, sess, { model_id })
   local cell_id = opts.cell_id or first_cell(nb, sess, model_id)
-  require("jupynvim")._nb_client(nb):call("widget_update", {
+  local cl = require("jupynvim")._nb_client(nb)
+  cl:call("widget_update", {
     session_id = nb.session_id,
     model_id = model_id,
     state = next(state) ~= nil and state or vim.empty_dict(),
@@ -1624,7 +1662,7 @@ function W.set(nb, model_id, state, opts)
     buffers = bufs,
     cell_id = cell_id,
   }, function(err)
-    if err then send_failed(err) end
+    if err then send_failed(nb, cl, err) end
   end)
   return true
 end
@@ -1643,14 +1681,15 @@ function W.custom(nb, model_id, content, opts)
     content = vim.empty_dict()
   end
   local cell_id = opts.cell_id or first_cell(nb, sess, model_id)
-  require("jupynvim")._nb_client(nb):call("widget_custom", {
+  local cl = require("jupynvim")._nb_client(nb)
+  cl:call("widget_custom", {
     session_id = nb.session_id,
     model_id = model_id,
     content = content,
     buffers = opts.buffers or {},
     cell_id = cell_id,
   }, function(err)
-    if err then send_failed(err) end
+    if err then send_failed(nb, cl, err) end
   end)
   return true
 end

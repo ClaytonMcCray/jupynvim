@@ -219,6 +219,7 @@ local function refresh_all()
     if B.nb and vim.api.nvim_buf_is_valid(buf) then refresh(B.nb) end
   end
 end
+M._refresh_all = refresh_all
 
 -- ── slots ───────────────────────────────────────────────────────────────
 
@@ -436,6 +437,15 @@ local function ask_library()
   end
 end
 
+-- True when the terminal supports Kitty graphics placeholders for math.renderer = "auto".
+function M._terminal_ok(Img)
+  Img = Img or Image
+  if type(Img) ~= "table" or type(Img.supported) ~= "function" then return false end
+  if not Img.supported() then return false end
+  if type(Img.identity) ~= "function" then return true end
+  return (type(Img.graphics) == "function" and Img.graphics() == true) or Img.identity() == "kitty"
+end
+
 -- Why images are off for a render, or nil. ask: start opening the library
 -- when nobody has asked yet, or when it was off and the loader's state has
 -- changed since (an install found it, say) (begin); status() never does.
@@ -445,7 +455,7 @@ local function inactive(ask)
   local ir = okc and type(cfg) == "table" and cfg.image_renderer or nil
   if ir ~= "placeholder" then return 'image_renderer is not "placeholder"' end
   if S.cfg.renderer == "auto" then
-    if not Image.supported() then return "the terminal is not kitty or Ghostty" end
+    if not M._terminal_ok(Image) then return "the terminal is not kitty or Ghostty" end
     if vim.api.nvim_ui_send == nil then return "Neovim 0.11 (math.renderer = \"image\" turns images on)" end
   end
   if S.lib == "off" and ask and loader_state() ~= S.lib_state then S.lib = "unasked" end

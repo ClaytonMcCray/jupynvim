@@ -23,10 +23,11 @@ function Commands.install(M, Image)
     local pattern = parts[2]
     local path = parts[3] or "~"
     local client = M.client_for(alias)
-    vim.notify("jupynvim: searching " .. alias .. ":" .. path .. " for " .. pattern)
+    -- a backend already gone has said why, and that stays the last line
+    if not client.dead then vim.notify("jupynvim: searching " .. alias .. ":" .. path .. " for " .. pattern) end
     client:call("search", { path = path, pattern = pattern }, function(err, res)
       if err then
-        vim.notify("jupynvim: search failed: " .. tostring(err), vim.log.levels.ERROR)
+        M._call_failed(alias, "search", err, client)
         return
       end
       vim.schedule(function()
@@ -139,13 +140,15 @@ function Commands.install(M, Image)
 
   vim.api.nvim_create_user_command("JupynvimImageMode", function(o)
     local mode = o.args:match("^%s*(%S+)%s*$") or ""
-    if mode ~= "chafa" and mode ~= "kitty" and mode ~= "placeholder" then
-      vim.notify("Usage: :JupynvimImageMode chafa|kitty|placeholder", vim.log.levels.WARN)
+    if mode == "chafa" then mode = "text" end  -- the old name of the text mode
+    if mode ~= "text" and mode ~= "kitty" and mode ~= "placeholder" then
+      vim.notify("Usage: :JupynvimImageMode placeholder|kitty|text", vim.log.levels.WARN)
       return
     end
     M.config.image_renderer = mode
-    pcall(function() require("jupynvim.notebook.image").clear_all() end)
-    -- the display-math images went with clear_all; forget them, so the next
+    -- (every image goes by its own delete: nothing of what is on the screen but ours is touched)
+    pcall(function() require("jupynvim.notebook.image").reset_renderer() end)
+    -- the display-math images went with reset_renderer; forget them, so the next
     -- render decides again under the new renderer
     pcall(function() require("jupynvim.notebook.mathimage").reset() end)
     for buf, nb in pairs(Notebook.all()) do
@@ -153,7 +156,7 @@ function Commands.install(M, Image)
       Render.refresh(nb, vim.fn.bufwinid(buf))
     end
     vim.notify("jupynvim image_renderer = " .. mode, vim.log.levels.INFO)
-  end, { nargs = 1, complete = function() return { "chafa", "kitty", "placeholder" } end })
+  end, { nargs = 1, complete = function() return { "placeholder", "kitty", "text" } end })
 
   -- :JupynvimMathMode auto|image|text: how display math in markdown cells is
   -- shown in this session (math.renderer in setup()). "text" is the one-line
@@ -209,14 +212,16 @@ function Commands.install(M, Image)
     end
     local alias = spec.label
     if not (M.config.remote or {})[alias] then alias = M._adhoc_profile(spec.host) end
-    local ok, err = pcall(M.use_remote, alias)
-    if not ok then
-      vim.notify("jupynvim: " .. tostring(err), vim.log.levels.ERROR)
-      return
-    end
     if path:sub(-6) == ".ipynb" then
+      -- a notebook opens without waiting for its backend: the open starts it
+      M._activate_remote(alias)
       M.open(path, { alias = alias })
     else
+      local ok, err = pcall(M.use_remote, alias)
+      if not ok then
+        vim.notify("jupynvim: " .. tostring(err), vim.log.levels.ERROR)
+        return
+      end
       local nerr
       path, nerr = M._remote_name(alias, path)
       if nerr == "timeout" then
@@ -250,7 +255,8 @@ function Commands.install(M, Image)
       for _, vl in ipairs(m[4].virt_lines or {}) do
         local s = ""
         for _, c in ipairs(vl) do s = s .. (c[1] or "") end
-        if s:find("#%d") or s:find("Python") or s:find("Markdown") then
+        -- a frame's top or bottom row, whatever its label says
+        if s:find("╭", 1, true) or s:find("╰", 1, true) then
           table.insert(frames, string.format("  row %d  width=%d  %q", m[2], vim.fn.strwidth(s), s:sub(1, 24)))
         end
       end
@@ -369,14 +375,16 @@ function Commands.install(M, Image)
   })
 
   -- :JupynvimCrossBuild: cross-compile the linux backend binary locally
-  -- (static musl, runs on PSC's old glibc). Output is auto-uploaded to remotes
-  -- on the next connect. One-time setup: brew install zig; cargo install
-  -- cargo-zigbuild; rustup target add x86_64-unknown-linux-musl.
+  -- (static musl, runs on PSC's old glibc). Output is uploaded on the next
+  -- connect of the remotes whose profile sets dev_core = true; every other
+  -- remote gets the signed release of the plugin's version. One-time setup:
+  -- brew install zig; cargo install cargo-zigbuild; rustup target add
+  -- x86_64-unknown-linux-musl.
   -- Builds every installed linux-musl rustup target (x86_64 always once
   -- added; add aarch64-unknown-linux-musl for arm64 remotes like AWS
-  -- Graviton). Auto-upload then picks the right one per remote via uname -m.
+  -- Graviton). The upload then picks the right one per remote via uname -sm.
   -- Install or update the local backend binary: the release prebuilt
-  -- (SHA256-checked), else a cargo build, and the in-process library with
+  -- (signature-checked), else a cargo build, and the in-process library with
   -- it (also when the core could not be installed). For plugin managers
   -- without a build hook, and to repair a stale binary. The download is
   -- renamed into place, so a running backend keeps its old binary until it
@@ -399,7 +407,18 @@ function Commands.install(M, Image)
 
   vim.api.nvim_create_user_command("JupynvimCrossBuild", function()
     local root = M._plugin_root()
-    local installed = vim.fn.systemlist({ "rustup", "target", "list", "--installed" }) or {}
+    -- the deploy's dev_core notice sends a machine with no Rust toolchain
+    -- here: rustup or cargo that cannot start says what to install, never
+    -- an error from inside the command
+    local SETUP = "install Rust (rustup), then brew install zig; cargo install cargo-zigbuild; "
+      .. "rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
+    local listed, installed = pcall(vim.fn.systemlist, { "rustup", "target", "list", "--installed" })
+    if not listed then
+      vim.notify("jupynvim: :JupynvimCrossBuild needs rustup, which is not on PATH; one-time setup: " .. SETUP,
+        vim.log.levels.WARN)
+      return
+    end
+    installed = installed or {}
     local targets = {}
     for _, t in ipairs(installed) do
       if t:match("linux%-musl$") then table.insert(targets, t) end
@@ -415,13 +434,22 @@ function Commands.install(M, Image)
       local triple = targets[i]
       vim.notify("jupynvim: cross-building " .. triple .. " ...", vim.log.levels.INFO)
       -- the backend's package only, as the cross build before an upload does
-      vim.system(M._cross_build_cmd(triple), { text = true }, function(res)
+      local cmd = M._cross_build_cmd(triple)
+      local started, serr = pcall(vim.system, cmd, { text = true }, function(res)
         vim.schedule(function()
           if res.code == 0 then
             M._binary_verified = {}  -- force re-upload check on next connect
-            vim.notify("jupynvim: " .. triple .. " OK -> " ..
-              root .. "/core/target/" .. triple .. "/release/jupynvim-core",
-              vim.log.levels.INFO)
+            -- one line that fits the message line (native.lua _one_line);
+            -- where the build is goes to the log
+            local line = ("jupynvim: %s built; uploaded on the next connect of profiles with dev_core = true")
+              :format(triple)
+            pcall(function()
+              require("jupynvim.log").info(line .. ": " .. root .. "/core/target/" .. triple .. "/release/jupynvim-core")
+            end)
+            local okf, fit = pcall(function()
+              return require("jupynvim.native")._one_line(line, ("jupynvim: %s built, for dev_core = true"):format(triple))
+            end)
+            vim.notify(okf and fit or line, vim.log.levels.INFO)
           else
             vim.notify("jupynvim: " .. triple .. " build failed:\n" ..
               (res.stderr or res.stdout or "?"), vim.log.levels.ERROR)
@@ -429,6 +457,10 @@ function Commands.install(M, Image)
           build(i + 1)
         end)
       end)
+      if not started then
+        vim.notify(("jupynvim: %s build could not start %s (%s); one-time setup: %s"):format(triple,
+          tostring(cmd[1]), vim.trim(tostring(serr)), SETUP), vim.log.levels.ERROR)
+      end
     end
     build(1)
   end, {})
@@ -441,7 +473,9 @@ function Commands.install(M, Image)
       vim.notify("usage: :JupynvimUseJob <alias> [<jobid>]", vim.log.levels.WARN)
       return
     end
-    M.use_job(parts[1], parts[2] or "")
+    -- every word after the alias is the job id: a third word, or a hint typed
+    -- as written (`<new jobid>`), is a usage error in M.use_job
+    M.use_job(parts[1], table.concat(parts, " ", 2))
   end, {
     nargs = "+",
     complete = function(_, line)
@@ -472,8 +506,9 @@ function Commands.install(M, Image)
        or arg:find("@") or arg:find("%.") then
       return M.connect_adhoc(arg)
     end
-    vim.notify("jupynvim: no profile or ssh-config host '" .. arg ..
-      "'. Use <user@host> for a new connection.", vim.log.levels.WARN)
+    -- one line (connect.lua notice()): a connect never stops at a hit-enter prompt
+    M._notice(vim.log.levels.WARN, "jupynvim: no profile or ssh-config host '" .. arg ..
+      "'; use user@host for a new one", "jupynvim: no profile '" .. arg .. "'")
   end, {
     nargs = "?",
     complete = function()
@@ -517,6 +552,7 @@ function Commands.install(M, Image)
   vim.api.nvim_create_user_command("JupynvimRenderStats", function()
     local img = require("jupynvim.notebook.image")
     local rnd = require("jupynvim.notebook.render")
+    local st = img.stats()
     local msg = string.format(
       "jupynvim render since last reset (now reset):\n    renders:   %d\n    tty writes: %d  (%d KB)"
         .. "\n      through nvim_ui_send: %d  (%d KB)"
@@ -524,17 +560,31 @@ function Commands.install(M, Image)
         .. "\n      terminal answers: %d of %d asked, %d given up"
         .. "\n      markers: %d of %d answered, %d given up"
         .. "\n    placement re-asserts: %d"
-        .. "\n    held while no terminal showed the editor: %d writes (%d KB), %d images sent again",
+        .. "\n    held while no terminal showed the editor: %d writes (%d KB), %d images sent again"
+        .. "\n    images: %d uploaded (%d KB to the terminal), %d in the terminal (%d MB of a budget of %d MB, limit %d MB), %d evicted"
+        .. "\n      medium: %s, cell: %dx%d px (%s), scale: %s, scheme: %s"
+        .. "\n      graphics: %s, terminal: %s, why: %s",
       rnd._render_n or 0, img._tty_n or 0, math.floor((img._tty_bytes or 0) / 1024),
       img._ui_send_n or 0, math.floor((img._ui_send_bytes or 0) / 1024),
       img._frames_sent or 0, img._frames_skipped or 0, img._frames_held or 0, img._frames_quiet or 0,
       img._acks_got or 0, img._acks_sent or 0, img._ack_timeouts or 0,
       img._marks_got or 0, img._marks_sent or 0, img._marks_lost or 0,
       img._place_writes or 0,
-      img._held_n or 0, math.floor((img._held_bytes or 0) / 1024), img._resent_n or 0)
+      img._held_n or 0, math.floor((img._held_bytes or 0) / 1024), img._resent_n or 0,
+      st.uploads, math.floor(st.terminal_bytes / 1024), st.images, math.floor(st.storage / 1048576),
+      math.floor(st.budget / 1048576), math.floor(st.storage_limit / 1048576), st.evictions,
+      tostring(st.medium), st.cell_w, st.cell_h, st.cell_exact and "exact" or "estimated",
+      tostring(st.scale), st.scheme,
+      st.graphics == nil and "asking" or (st.graphics and "yes" or "no (text mode)"), tostring(st.identity), tostring(st.why))
+    if type(st.tmux) == "table" and st.tmux.known then
+      msg = msg .. string.format("\n      tmux: allow-passthrough %s, pane %s, %d client(s), hooks %s",
+        st.tmux.passthrough == "" and "(no such option)" or st.tmux.passthrough, st.tmux.hidden and "hidden" or "shown",
+        st.tmux.clients, tostring(st.tmux.hooks_state or "not set"))
+    end
     rnd._render_n = 0
     -- what is still on its way counts in the next period (image.lua)
     img.reset_stats()
+    img.reset_image_stats()
     vim.notify(msg, vim.log.levels.INFO)
   end, {})
 
@@ -593,6 +643,9 @@ function Commands.install(M, Image)
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
+      -- First: nothing is recovered from here on, the backend is stopped on
+      -- purpose (the exits that follow are not crashes).
+      M._leaving = true
       for b, nb in pairs(Notebook.all()) do
         pcall(M._persist_cursor_positions, nb, b)
       end
@@ -608,9 +661,25 @@ function Commands.install(M, Image)
   vim.api.nvim_create_user_command("JupynvimClearOutputs", function() M.clear_outputs(0) end, {})
   vim.api.nvim_create_user_command("JupynvimClearCellOutput", function() M.clear_cell_output(0) end, {})
 
+  -- Starts the backend again for notebooks that lost it and restores them from
+  -- the editor's copy (unsaved edits and outputs stay). :JupynvimReset reloads
+  -- from disk instead.
+  vim.api.nvim_create_user_command("JupynvimRecover", function() M.recover() end, {
+    desc = "jupynvim: restart the backend for notebooks that lost it and reattach them",
+  })
+
   -- Nuclear reset: close all sessions, wipe all notebook buffers, reload from
   -- disk. Each notebook is closed on, and reopened from, its own backend.
   vim.api.nvim_create_user_command("JupynvimReset", function()
+    -- The reopen below must meet a backend that starts, not the stub of a guard
+    -- trip: forget the crash history and every stub first.
+    M._crash_log = {}
+    M._blocked = {}
+    M._lifted_stubs = {}
+    for alias, cl in pairs(M.clients or {}) do
+      if cl.blocked then M.clients[alias] = nil end
+    end
+    if M.client and M.client.blocked then M.client = nil end
     for buf, nb in pairs(Notebook.all()) do
       -- reopened by the path its backend opened: the buffer name is resolved
       -- against this machine (through symlinks), which can name nothing on a
@@ -622,8 +691,11 @@ function Commands.install(M, Image)
       pcall(function() require("jupynvim.notebook.mathimage").forget_buffer(buf) end)
       pcall(Image.clear_all)
       if vim.api.nvim_buf_is_valid(buf) then
+        -- a notebook closed with :bdelete stays closed; one that 'nohidden'
+        -- unloaded is still on the buffer list and comes back
+        local closed = not vim.api.nvim_buf_is_loaded(buf) and vim.fn.buflisted(buf) == 0
         vim.api.nvim_buf_delete(buf, { force = true })
-        if path:match("%.ipynb$") then
+        if not closed and path:match("%.ipynb$") then
           vim.defer_fn(function() M.open(path, { force = true, alias = alias }) end, 100)
         end
       end
@@ -631,6 +703,48 @@ function Commands.install(M, Image)
     pcall(function() require("jupynvim.notebook.mathimage").reset() end)
     vim.notify("jupynvim: reset complete", vim.log.levels.INFO)
   end, {})
+
+  -- What a failed write needs to stop the rest of a typed line (M._bufwrite
+  -- in init.lua): the line that is running, and, for a write-all, the buffer
+  -- it stops at. Both end when the next line is typed and when the loop is
+  -- idle. The write after the last buffer of a write-all is a plain file's
+  -- or one that a BufWriteCmd takes; a plain file's BufWritePost stops it.
+  -- Whether a key was read since the loop was last idle tells a write that a
+  -- typed line or key drives from one a vim.defer_fn callback makes
+  -- (M._unattended_write); the listener sets a flag, and after a failed write
+  -- in Insert, Replace or Command-line mode (M._drop_rest) it drops the keys
+  -- no one typed, the rest of the mapping, up to the key the write put after
+  -- them (M._DROP_END), a typed key or the loop being idle.
+  local chain = vim.api.nvim_create_augroup("jupynvim_write_chain", { clear = true })
+  vim.api.nvim_create_autocmd("CmdlineLeave", {
+    group = chain,
+    callback = function()
+      M._chain_clear()
+      local ev = vim.v.event
+      if ev.cmdtype == ":" and not ev.abort then M._cmdline_now = vim.fn.getcmdline() end
+    end,
+  })
+  vim.api.nvim_create_autocmd("SafeState", { group = chain, callback = function() M._chain_idle() end })
+  vim.on_key(function(key, typed)
+    M._key_seen = true
+    if M._drop_rest then
+      -- the end of the keys the failed write found (M._DROP_END), a typed key,
+      -- or no key left behind this one (the <Esc> :normal makes when its
+      -- keys run out, if the end was flushed): the drop is over
+      if key == M._DROP_END or typed ~= "" or vim.fn.state("m") == "" then
+        M._drop_rest = nil
+        if key == M._DROP_END then return "" end
+        return
+      end
+      return ""
+    end
+  end, vim.api.nvim_create_namespace("jupynvim_write_chain"))
+  -- (A notebook or a jupynvim:// file fires BufWritePost itself, inside its write (M._bufwrite), which
+  -- interrupts when it ends: the event of that write interrupts nothing.)
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = chain,
+    command = "if get(g:, 'jupynvim_interrupt_at', 0) == expand('<abuf>') + 0 && !v:lua.require'jupynvim'._firing_save_events(expand('<abuf>') + 0) | let g:jupynvim_interrupt_at = 0 | call interrupt() | endif",
+  })
 
   -- Diagnostic: print the current state of the notebook buffer.
   vim.api.nvim_create_user_command("JupynvimDebug", function()
@@ -653,7 +767,7 @@ function Commands.install(M, Image)
     end
     print(string.format("image.supported: %s", tostring(Image.supported())))
     print(string.format("image_ids: %s", vim.inspect(nb.image_ids or {})))
-    print(string.format("placements: %s", vim.inspect(Image._placements or {})))
+    print(string.format("images: %s", vim.inspect(Image.stats())))
   end, {})
 end
 

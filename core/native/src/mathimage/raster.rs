@@ -16,7 +16,7 @@ use ratex_font::FontId;
 use ratex_types::color::Color;
 use ratex_types::display_item::{DisplayItem, DisplayList};
 use ratex_types::path_command::PathCommand;
-use tiny_skia::{FillRule, Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
+use tiny_skia::{FillRule, Paint, PathBuilder as SkiaPath, PixmapMut, Rect, Stroke, Transform};
 use ttf_parser::{Face, GlyphId};
 
 use super::{fonts, MathErr, MAX_BOX_EM, MAX_GRID, MAX_PIXELS, MIN_SHRINK};
@@ -183,7 +183,7 @@ pub fn check_glyphs(dl: &DisplayList) -> Result<(), MathErr> {
 }
 
 /// A glyph outline into a path; font y grows up, the canvas's down.
-struct Pb(PathBuilder);
+struct Pb(SkiaPath);
 
 impl ttf_parser::OutlineBuilder for Pb {
     fn move_to(&mut self, x: f32, y: f32) {
@@ -346,7 +346,7 @@ fn draw_glyph(
         return Ok(());
     }
     ink.spend(area)?;
-    let mut pb = Pb(PathBuilder::new());
+    let mut pb = Pb(SkiaPath::new());
     if face.outline_glyph(gid, &mut pb).is_none() {
         return Ok(());
     }
@@ -444,7 +444,7 @@ fn draw_path(
     let p = paint(color, true);
     // Build from the pixel points, in command order (three per command).
     let build = |cmds: &[PathCommand], first: usize| -> Option<tiny_skia::Path> {
-        let mut b = PathBuilder::new();
+        let mut b = SkiaPath::new();
         let mut k = first;
         for c in cmds {
             let at = |i: usize| pts[k + i];

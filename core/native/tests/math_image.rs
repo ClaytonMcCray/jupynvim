@@ -10,7 +10,7 @@ use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use jupynvim::abi::*;
+use jupynvim::runtime::abi::*;
 use jupynvim::mathimage::{MAX_PNG, MAX_PRELUDE, MAX_TEX};
 use jupynvim::*;
 
