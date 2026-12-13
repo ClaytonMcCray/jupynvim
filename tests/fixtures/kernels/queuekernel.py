@@ -8,10 +8,17 @@ kernel's side, and measures how long the backend takes:
   python queuekernel.py -f CONNECTION_FILE
 
 It speaks the protocol on the ports of the connection file (shell ROUTER, iopub PUB), signed with its key,
-and reads one shell message at a time: status busy, the work, the reply, a drain, status idle. The drain
-reads every message already waiting in the shell socket into a backlog (read in order, handled before the
-socket is read again); each execute_request found there is one that reached the kernel while the run
-before it was not over, and counts as an overlap.
+and reads one shell message at a time: status busy, the work, a drain, the reply, status idle. The drain of
+an execute_request reads every message already waiting in the shell socket into a backlog (read in order,
+handled before the socket is read again); each execute_request found there is one that reached the kernel
+while the run before it was not over, and counts as an overlap. The drain comes before the reply: once the
+reply is out the backend may count the run as over (its idle status lost, the next run goes one second
+after the reply), and a host that holds this process a moment after the reply would make that next run
+one the drain finds. A request that is no run (kernel_info_request, complete_request, inspect_request) is
+answered with no drain: the backend writes those at once, and a run written behind one (the notebook's
+setup run right after the kernel_info_request that tells the backend the kernel is up, or a run behind
+the kernel_info_request the backend sends to a kernel that seems to have stopped reading) reached the
+kernel while no run was going.
 
 It keeps three records:
   order     the msg_type of every message it handled, in the order handled
@@ -159,7 +166,7 @@ def run(code, silent, msg):
 
 
 def handle(idents, msg):
-    """Reads one request as the kernel does: busy, the work, the reply, the drain, idle."""
+    """Reads one request as the kernel does: busy, the work, the drain (an execute_request's), the reply, idle."""
     global count, idle_at
     mt = msg["header"]["msg_type"]
     order.append(mt)
@@ -187,11 +194,14 @@ def handle(idents, msg):
             status("idle", msg)
             idle_at = time.perf_counter()
             time.sleep(float(secs))
+            # the drain before the reply: once it is sent the run is over, and the next request may come at
+            # once (a drain after it, the process held a moment by a busy host, counted that one as an overlap)
+            drain()
             sess.send(shell, "execute_reply", {"status": "ok", "execution_count": count, "payload": [],
                                                "user_expressions": {}}, parent=msg, ident=idents)
-            drain()
             return
         goes_idle = run(code, silent, msg)
+        drain()
         sess.send(shell, "execute_reply", {"status": "ok", "execution_count": count, "payload": [],
                                            "user_expressions": {}}, parent=msg, ident=idents)
     elif mt == "complete_request":
@@ -201,7 +211,6 @@ def handle(idents, msg):
     elif mt == "inspect_request":
         sess.send(shell, "inspect_reply", {"status": "ok", "found": False, "data": {}, "metadata": {}},
                   parent=msg, ident=idents)
-    drain()
     if goes_idle:
         status("idle", msg)
     if mt == "execute_request":

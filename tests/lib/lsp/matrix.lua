@@ -25,7 +25,8 @@
 -- notebook's own folder (what this matrix did before C11 existed); any other
 -- value is a folder to start in (read only: nothing is written there).
 -- For debugging: MATRIX_FIXTURE=<name> opens another fixture first, MATRIX_WAIT_FIRST
--- sets the seconds to wait for the first answer, MATRIX_LSPLOG=1 keeps Neovim's LSP
+-- sets the seconds to wait for the attach (the server's answer to initialize) and then
+-- for its first diagnostics, MATRIX_LSPLOG=1 keeps Neovim's LSP
 -- log in <MATRIX_OUT>.lsplog, MATRIX_HARD_TIMEOUT sets the hard stop (default 1700 s),
 -- MATRIX_INDEX_WAIT the seconds the Julia run waits for the server's indexing (default 480).
 --
@@ -70,6 +71,13 @@ local STRICT = vim.env.MATRIX_STRICT == "1"
 local OUT = vim.env.MATRIX_OUT
 
 local S = dofile(libdir .. "/servers.lua")
+-- Every wait of this matrix for a server (its attach, its first analysis, an answer to a request) ends at the event
+-- it waits for, and its ceiling is held at the run's machine factor (tests/lib/suite/machine_factor.lua): on the
+-- clamped 3 vCPU macOS VM of CI (x4.1), beside the other runs of lsp_servers_spec, pyright took 47 s to its first
+-- diagnostics and 30 s was too little for its first completion, and the R server initialized after 65 s and had
+-- published nothing 120 s after its start. HELD(x) is x (s or ms) held at the factor, a whole number.
+local MF = dofile(repo .. "/tests/lib/suite/machine_factor.lua")
+local function HELD(x) return math.floor(MF.limit(x) + 0.5) end
 
 -- ---------- output ----------
 local outf = OUT and io.open(OUT, "w") or nil
@@ -146,7 +154,7 @@ local function reap()
 end
 
 -- a hard stop for a run that hangs (the outer timeout only kills Neovim)
-local HARD = tonumber(vim.env.MATRIX_HARD_TIMEOUT) or 1700
+local HARD = tonumber(vim.env.MATRIX_HARD_TIMEOUT) or HELD(1700)
 vim.defer_fn(function()
   io.stdout:write(("FATAL %s the matrix ran past %d s\n"):format(SERVER, HARD))
   reap()
@@ -214,9 +222,9 @@ vim.lsp.enable(SERVER)
 
 local FIXTURE = vim.env.MATRIX_FIXTURE or ({ julials = "cells_jl", r_language_server = "cells_r" })[SERVER] or "cells_py"
 local LANG = ({ julials = "julia", r_language_server = "r" })[SERVER] or "python"
-local WAIT_FIRST = tonumber(vim.env.MATRIX_WAIT_FIRST) or ({ julials = 300, r_language_server = 120 })[SERVER] or 60
+local WAIT_FIRST = tonumber(vim.env.MATRIX_WAIT_FIRST) or HELD(({ julials = 300, r_language_server = 120 })[SERVER] or 60)
 local QUIET = ({ julials = 6, r_language_server = 4 })[SERVER] or 2.5
-local QUIET_MAX = ({ julials = 90, r_language_server = 40 })[SERVER] or 20
+local QUIET_MAX = HELD(({ julials = 90, r_language_server = 40 })[SERVER] or 20)
 
 -- Julia: the notebook sits in a folder of the kernel's project (a private copy)
 local NBDIR = run .. "/nb"
@@ -412,7 +420,7 @@ local function open(name)
   local path = copy_fixture(name)
   vim.cmd("edit " .. vim.fn.fnameescape(path))
   local buf = vim.fn.bufnr(path)
-  vim.wait(15000, function() return NB.get(buf) ~= nil and vim.b[buf].jupynvim_filetype ~= nil end, 20)
+  vim.wait(HELD(15000), function() return NB.get(buf) ~= nil and vim.b[buf].jupynvim_filetype ~= nil end, 20)
   return buf
 end
 
@@ -426,15 +434,39 @@ if vim.bo[buf].filetype ~= LANG then
   info(("filetype is %q, wanted %q"):format(vim.bo[buf].filetype, LANG))
 end
 
+-- The attach is the server's answer to initialize, waited for up to WAIT_FIRST seconds. The plugin starts the
+-- server first (its client is on the buffer from then on, not yet initialized: a Julia or R server once the
+-- kernel's probe has answered, at most lsp_env_timeout_ms, a Python one once the kernel has named its
+-- interpreter; a kernel on another environment restarts it), and the answer can take long: LanguageServer.jl
+-- loads its packages before it reads a message (3 s alone on an M-series Mac, 12 s alone on its efficiency
+-- cores, 49 s there beside the other runs of lsp_servers_spec), the R server languageserver's (18 s there), and
+-- on the CI runners beside the other sections of the suite both took past the 30 s this waited before.
 local client
-vim.wait(30000, function()
+local t_attach = vim.uv.hrtime()
+local function attach_secs() return (vim.uv.hrtime() - t_attach) / 1e9 end
+local started_ids, t_started = {}, nil
+vim.wait(WAIT_FIRST * 1000, function()
+  for _, c in ipairs(vim.lsp.get_clients({ bufnr = buf, name = SERVER, _uninitialized = true })) do
+    if not started_ids[c.id] then
+      started_ids[c.id] = c
+      t_started = t_started or attach_secs()
+    end
+  end
   client = vim.lsp.get_clients({ bufnr = buf, name = SERVER })[1]
   return client ~= nil
 end, 50)
 if not client then
-  check("ATTACH", "FAIL", SERVER .. " did not attach")
+  local n, live = 0, 0
+  for _, c in pairs(started_ids) do
+    n = n + 1
+    if not c:is_stopped() then live = live + 1 end
+  end
+  check("ATTACH", "FAIL", n == 0 and ("%s did not attach: the plugin started no client within %d s"):format(SERVER, WAIT_FIRST)
+    or ("%s did not attach: %d client(s) started (the first after %.1f s), %d still running, none initialized within %d s")
+      :format(SERVER, n, t_started, live, WAIT_FIRST))
   return finish()
 end
+info(("attach: the client started after %.1f s and initialized after %.1f s"):format(t_started or 0, attach_secs()))
 local caps = client.server_capabilities or {}
 info(("client %d attached (pull %s); notebookDocumentSync=%s sync=%s incr=%s pull=%s"):format(client.id, PULL and "advertised" or "not advertised",
   tostring(caps.notebookDocumentSync ~= nil), vim.inspect(caps.textDocumentSync and (type(caps.textDocumentSync) == "table"
@@ -460,7 +492,7 @@ info(("publishes=%d pulls=%s"):format(pubs[client.id] or 0, table.concat(pulls[c
 local BUFURI = vim.uri_from_bufnr(buf)
 
 local function request(method, params, timeout)
-  local r, err = client:request_sync(method, params, timeout or 30000, buf)
+  local r, err = client:request_sync(method, params, HELD(timeout or 30000), buf)
   if not r then return nil, "no answer: " .. tostring(err) end
   if r.err then return nil, "error: " .. oneline(r.err.message or vim.inspect(r.err), 120) end
   return r.result
@@ -558,7 +590,7 @@ local HELPER_DEF_REL = ({ julials = 1, r_language_server = 1 })[SERVER] or 1 -- 
 if SERVER == "julials" then
   local row, col = find_in_cell("c3", "norm")
   local t0, got = vim.uv.hrtime(), false
-  local index_wait = tonumber(vim.env.MATRIX_INDEX_WAIT) or 480
+  local index_wait = tonumber(vim.env.MATRIX_INDEX_WAIT) or HELD(480)
   while (vim.uv.hrtime() - t0) / 1e9 < index_wait do
     if flat_text(request("textDocument/hover", pos_params(row, col + 1), 15000)) ~= "" then got = true break end
     vim.wait(3000)
@@ -600,7 +632,7 @@ run_check("C2", function()
   -- the second notebook: no import anywhere
   local buf2 = open("no_import")
   local c2
-  vim.wait(30000, function() c2 = vim.lsp.get_clients({ bufnr = buf2, name = SERVER })[1]; return c2 ~= nil end, 50)
+  vim.wait(HELD(30000), function() c2 = vim.lsp.get_clients({ bufnr = buf2, name = SERVER })[1]; return c2 ~= nil end, 50)
   if not c2 then return "FAIL", first .. "; no_import.ipynb got no server" end
   do
     local t = {}
@@ -611,7 +643,7 @@ run_check("C2", function()
     end
     info("clients: " .. table.concat(t, " | ") .. " buf=" .. buf .. " buf2=" .. buf2)
   end
-  local ready2, d2 = wait_ready(buf2, c2, 40, QUIET, QUIET_MAX, true)
+  local ready2, d2 = wait_ready(buf2, c2, HELD(40), QUIET, QUIET_MAX, true)
   info("no_import.ipynb ready: " .. tostring(ready2) .. " " .. d2)
   if not ready2 then return "FAIL", first .. "; no_import.ipynb: " .. d2 end
   local hit
@@ -784,7 +816,7 @@ run_check("C9", function()
   if not ok_ready then return "FAIL", "no analysis to read: " .. ready_detail end
   local function quiet_after_edit()
     local n0 = pubs[client.id] or 0
-    vim.wait(15000, function() return (pubs[client.id] or 0) > n0 end, 100)
+    vim.wait(HELD(15000), function() return (pubs[client.id] or 0) > n0 end, 100)
     local last, t = pubs[client.id] or 0, vim.uv.hrtime()
     vim.wait(QUIET_MAX * 1000, function()
       local n = pubs[client.id] or 0

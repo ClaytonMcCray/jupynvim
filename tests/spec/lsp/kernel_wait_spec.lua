@@ -86,6 +86,9 @@ local function load1() return (vim.uv.loadavg()) end
 -- run `measure` (returns a median in ms) up to four times while the load is over the CPU count; beside other
 -- sections (JNV_SECTION_QUIET) a run over its limit is deferred, not judged
 local function budgeted(label, limit, measure)
+  -- the limit held at this machine's speed: times the run's machine factor (tests/lib/suite/machine_factor.lua)
+  limit = (package.loaded.jnv_machine_factor or dofile((vim.env.JNV_REPO or vim.fn.getcwd())
+    .. "/tests/lib/suite/machine_factor.lua")).limit(limit)
   local last
   for _ = 1, 4 do
     local before = load1()
@@ -285,6 +288,67 @@ local function backend_idle(nb)
   end
   return false
 end
+-- The kernel's completer and inspector load on their first ask (IPython's completer and jedi), and a loaded host
+-- takes that past the backend's 2 s for a shell request: on the 3-vCPU CI VM beside two other sections, K1's first
+-- completion of notebook mode was answered `complete_request timed out` and offered only the server's item, which
+-- fails K1 twice though the kernel answers in its own time once loaded. So each is asked here, through the backend,
+-- until one answer is ok (at most 60 s): K1 then asks a kernel that is ready, as the K7 cases do.
+local function kernel_ready(nb)
+  local cl = J._live_client(nb)
+  if not cl then return false end
+  local asks = {
+    { "complete", { session_id = nb.session_id, code = "pri", cursor_pos = 3 } },
+    { "inspect", { session_id = nb.session_id, code = "print", cursor_pos = 5, detail_level = 0 } },
+  }
+  local t0 = ms_now()
+  for _, a in ipairs(asks) do
+    local ok = false
+    while not ok and ms_now() - t0 < 60000 do
+      local done
+      cl:call(a[1], a[2], function(err, res) ok = err == nil and type(res) == "table" and res.status == "ok"; done = true end)
+      vim.wait(10000, function() return done end, 10)
+    end
+    if not ok then return false end
+  end
+  return true
+end
+-- B22 cold: the kernel's first completion, before anything loaded its completer, is answered ok through the backend
+-- within the backend's 2 s for a shell request (what K1 asked before kernel_ready, which now warms the kernel first). A
+-- timed check by the plan's load rule: beside other sections (JNV_SECTION_QUIET) a run over its limit is deferred;
+-- alone it fails when the 1-minute load before and after it was at most the CPU count, else it is UNDECIDED (a pass,
+-- a failure with JNV_COALESCE_DECIDE=1). A first ask cannot be made twice, so there is one measurement, not budgeted()'s
+-- retries.
+local function cold_first(L, nb)
+  local cl = J._live_client(nb)
+  local label = L .. ": B22 the kernel's first completion, cold, is answered ok within the backend's 2 s"
+  if not cl then chk(label, false, "no backend client"); return end
+  local before = load1()
+  local t0 = ms_now()
+  local done, ok, why
+  cl:call("complete", { session_id = nb.session_id, code = "pri", cursor_pos = 3 }, function(err, res)
+    ok = err == nil and type(res) == "table" and res.status == "ok"
+    why = err ~= nil and (type(err) == "table" and (err.message or vim.inspect(err)) or tostring(err))
+      or (type(res) == "table" and res.status) or "no answer"
+    done = true
+  end)
+  vim.wait(10000, function() return done end, 5)
+  local ms, after = ms_now() - t0, load1()
+  if ok and not FORCE_OVER then
+    chk(("%s: %.0f ms"):format(label, ms), true)
+    return
+  end
+  if QUIET ~= "" then
+    io.write(("  DEFERRED beside other sections (run again alone): %s: %.0f ms, %s%s (load %.1f/%.1f on %d CPUs)\n")
+      :format(label, ms, tostring(why), FORCE_OVER and " (JNV_COALESCE_FORCE_OVER=1)" or "", before, after, cpus))
+    deferred[#deferred + 1] = label
+    return
+  end
+  if (before <= cpus and after <= cpus) or DECIDE then
+    chk(label, false, ("%.0f ms, %s (load %.1f/%.1f on %d CPUs)"):format(ms, tostring(why), before, after, cpus))
+  else
+    io.write(("  ok %s UNDECIDED (load %.1f on %d CPUs), %.0f ms, %s\n"):format(label, math.max(before, after), cpus, ms, tostring(why)))
+  end
+end
 -- ms from vim.lsp.buf.hover() (after `prep`) to a float that holds every string of `wants` (nil: none within 8 s),
 -- and the floats
 local function hover_ms(prep, wants)
@@ -471,6 +535,8 @@ local function flavour(F)
   local function cprep(text, col) return function() put(ctl, text, col) end end
   vim.cmd("buffer " .. buf)
   chk(L .. ": the backend holds no run (precondition)", backend_idle(nb))
+  cold_first(L, nb)
+  chk(L .. ": the kernel's completer and inspector are loaded (precondition)", kernel_ready(nb))
 
   -- K1 the kernel idle: its answer joins the server's, one call each
   do
@@ -758,6 +824,7 @@ do
       local function cprep(text, col) return function() put(ctl, text, col) end end
       vim.cmd("buffer " .. buf)
       chk(L .. ": the remote backend holds no run (precondition)", backend_idle(nb))
+      chk(L .. ": the remote kernel's completer and inspector are loaded (precondition)", kernel_ready(nb))
       do
         local log, restore = rpc_log(nb)
         CM.enter_command(buf)
@@ -809,6 +876,10 @@ stop_servers({ "ywin", "ycomp", "ynb" })
 local function deleted_case(tag, body)
   local L = "K deleted cell, " .. tag
   local p = ("%s/t23_del_%s.ipynb"):format(tmp, tag)
+  -- e2 runs until the case makes its gate file (at most 60 s): a cell queued behind it is still queued when the case
+  -- deletes it, on a machine of any speed (a 3 s sleep had ended, and the 1 s cell behind it too, before the delete
+  -- beside other sections on a loaded runner)
+  local gate = ("%s/t23_gate_%s"):format(tmp, tag)
   local function code(id, src)
     return { cell_type = "code", id = id, metadata = vim.empty_dict(), source = src, execution_count = vim.NIL, outputs = {} }
   end
@@ -816,7 +887,8 @@ local function deleted_case(tag, body)
   f:write(vim.json.encode({ nbformat = 4, nbformat_minor = 5,
     metadata = { kernelspec = { display_name = "python", language = "python", name = "python3" },
                  language_info = { name = "python" } },
-    cells = { code("e1", "import time\ntime.sleep(4)"), code("e2", "import time\ntime.sleep(3)"),
+    cells = { code("e1", "import time\ntime.sleep(4)"), code("e2", ('import os, time\nt0 = time.time()\nwhile not os.path.exists("%s") and time.time() - t0 < 60:\n'
+                .. "    time.sleep(0.02)"):format(gate)),
               code("e3", "import time\ntime.sleep(1)"), code("e4", "price = 3\nprint\npri") } }))
   f:close()
   local buf = open_nb(p)
@@ -831,6 +903,11 @@ local function deleted_case(tag, body)
       and #vim.lsp.get_clients({ bufnr = buf }) == 1, dump(vim.tbl_map(function(c) return c.name end,
         vim.lsp.get_clients({ bufnr = buf }))))
   local T = { L = L, buf = buf, nb = nb }
+  -- e2's run ends
+  function T.release()
+    local g = assert(io.open(gate, "w"))
+    g:close()
+  end
   function T.ids_now() return vim.tbl_map(function(c) return c.id end, nb.cells) end
   function T.key(keys)
     CM.enter_command(buf)
@@ -964,7 +1041,7 @@ deleted_case("queued", function(T)
   local L, buf, nb = T.L, T.buf, T.nb
   local lab = L .. " [dd]"
   CM.enter_command(buf)
-  put(buf, "time.sleep(3)", 0)
+  put(buf, "t0 = time.time()", 0)
   J.run_cell(buf)
   chk(lab .. ": e2 runs (precondition)", vim.wait(10000, function() return busy_cell(nb, "e2") end, 20))
   put(buf, "time.sleep(1)", 0)
@@ -978,6 +1055,7 @@ deleted_case("queued", function(T)
   local st3 = nb.cell_state["e3"]
   chk(lab .. ": e3 is deleted while it waits, its state left queued (precondition)", nb:get_cell("e3") == nil
       and st3 ~= nil and st3.exec_state == "queued" and (st3.pending or 0) > 0, dump(T.ids_now()) .. " " .. dump(st3))
+  T.release()
   chk(lab .. ": the runs ended (precondition)", backend_idle(nb))
   vim.wait(20000, function() return not busy_cell(nb, "e2") end, 50)
   T.joins(lab .. " [the runs ended]")

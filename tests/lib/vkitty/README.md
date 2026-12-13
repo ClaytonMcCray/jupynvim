@@ -522,6 +522,7 @@ none. Exit status 0 passes, 1 fails, 2 is a usage or input error.
 | Option | The check |
 |---|---|
 | `--queries LIST` | the first graphics commands are the medium questions, `a=q` with these `t=` in this order (`s` shared memory, `t` file, `d` direct, `f` persistent file; the list is `s,t,d` for the three questions), all in one write (one `data` event of the recording), with nothing among them but an XTVERSION request. Deletes before the first question are allowed (the editor clears the terminal's images when it starts). `none`: there is no graphics command at all (text mode wrote nothing). A transmission before the questions, the wrong order, two writes, text, a status request or a delete among them fail |
+| `--link` | with `--queries`: the stream came through a link that passes it on in pieces of its own (`tests/lib/stream/tty_relay.py --out-rate`, ssh, mosh), so the recording's writes are the link's: the questions are to be together, with nothing among them, not in one write |
 | `--medium s\|t\|d\|none` | every transmission (`a=t`, `a=T`, `a=f`) uses that medium, and there is one; `none`: there is no transmission |
 | `--no-graphics-after-queries` | no `a=t`, `a=T`, `a=f`, `a=p`, `a=d` or chunk after the questions (the first commands `--queries` lists, else the questions the stream begins with, after its leading deletes); a later question, such as an animation's fence, is allowed |
 | `--resolve MARK` | every placeholder cell on the screen at MARK names an image the terminal holds and a placement that draws it (the report's `missing` is empty), there is at least one, and every `a=p U=1` in the selection names an image transmitted before it to this terminal: a reattach forgets what was transmitted before it |
@@ -610,6 +611,18 @@ median, or one counted run. It is printed as undecided, which is not a failure, 
 left no counted measurement: the case line says `UNDECIDED` with the counted share of the work, and
 the spec ends with the line `N timed cases undecided (host busy): CASES` before its verdict. A quiet
 machine decides every limit.
+
+A slower CPU is not a busy host: its samples count, and are slower all the same. So the rate limits
+of the tokenizer and the replay are held at the machine's speed (`perfclock.speed` and `scaled`): a
+fixed piece of work of the harness's kind (a regex scan of terminal text, tuples, a dict of counts,
+text written a cell at a time) is timed once a run, and on a machine where it runs at a share of
+its rate where the limits were set (an M3 Max, with the same Python version: `REF_RATES` has 3.12
+and 3.14) the limits are that share of the table's, never less than an eighth; a machine as fast or
+faster keeps them. The ubuntu runner of the CI ran the tokenizer at 0.69 and the replay at 0.48 of
+an M3 Max's rate on the same Python 3.14. Every limit is also held at the run's machine factor
+(`tests/lib/suite/machine_factor.py`, one number for the whole suite run, 1.00 on that Mac at rest):
+an upper bound (`p50_verdict`, `tries_verdict`, `retry`) is the limit times it, and a rate limit is at
+most the limit over it.
 
 | Path | Budget |
 |---|---|

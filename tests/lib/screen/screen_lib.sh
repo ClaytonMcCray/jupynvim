@@ -12,6 +12,8 @@ source "$ROOT/tests/lib/suite/proctree.sh"
 # JNV_SHARD=S/K: block S of K of the cases (tests/lib/suite/sections.sh splits a
 # long screen test over several runs this way)
 source "$ROOT/tests/lib/suite/shard.sh"
+# the machine factor of the timed checks (jnv_machine_factor, jnv_mf_scale): a time limit held at this machine's speed
+source "$ROOT/tests/lib/suite/machine_factor.sh"
 
 # Under the run's TMPDIR (macOS mktemp ignores TMPDIR for -t or no template)
 WORK="$(mktemp -d "$TMPDIR/jupynvim_screen.XXXXXX")"
@@ -640,7 +642,7 @@ PLAIN="order == ['c1','c2','c3','c4'] and all(cells[i] == base[i] for i in ['c1'
 run_cases() {
   local want=("$@") c todo=() i
   for c in $(declare -F | awk '{print $3}' | grep '^case_' | sort -t_ -k2 -n); do
-    if [ ${#want[@]} -eq 0 ] || [[ " ${want[*]} " == *" ${c#case_} "* ]]; then todo+=("$c"); fi
+    if [ ${#want[@]} -eq 0 ] || [[ " ${want[*]+"${want[*]}"} " == *" ${c#case_} "* ]]; then todo+=("$c"); fi
   done
   if ! jnv_shard_range "${#todo[@]}"; then
     echo "FAIL $(basename "$0"): JNV_SHARD=${JNV_SHARD:-} is not S/K"

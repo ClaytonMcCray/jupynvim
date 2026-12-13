@@ -130,6 +130,20 @@ local function read_shm(name, len, keep)
   return bytes
 end
 local function answer(seq) vim.api.nvim_exec_autocmds("TermResponse", { data = { sequence = seq } }) end
+-- A terminal that answers every status request it reads, as the uploads go, until `cond()` holds (at most `ms`): true,
+-- or false, -1 as vim.wait says. An upload of more than 64 KB is more than one segment, each with its own request, and
+-- an answer that comes more than R.up.slow_ms (200 ms) after its request halves the window (R.up.answer): on a loaded
+-- host the answers a spec gives after its look at what was written are that late, and the upload that waited then goes
+-- in more rounds than one, each waiting for its own answers.
+function fx.answer_until(cond, ms)
+  local t_end = vim.uv.hrtime() + (ms or 5000) * 1e6
+  while true do
+    for _ = 1, (Image._acks_info().up or { n = 1 }).n do answer("\27[0n") end
+    if cond() then return true end
+    if vim.uv.hrtime() > t_end then return false, -1 end
+    vim.wait(20)
+  end
+end
 -- The window of the direct uploads (R.up.win) holds one whole upload and a little more, which is what a window of room
 -- for one write at a time was before uploads went in segments: `fx.one_window(true)` has every answer of the library set
 -- it as the answer is taken in, `fx.one_window(false)` puts the library's call and the window back.
@@ -1817,6 +1831,101 @@ do
   fresh_state()
 end
 
+-- ══ HO5. inside an old tmux the first replace-mode picture does not wait for a marker nobody answers ═
+-- tmux before 3.2 answers status requests but not XTVERSION. With only remote notebooks (no local backend attached, so
+-- M.attach never asks the running tmux its version) and a medium set by hand (no medium question), the picture of a
+-- replace-mode GIF is the first write that wants a marker (R.send_picture). It asks the running tmux its version, as a
+-- frame and an upload do: 3.1c gives the marker up, and the picture goes at once, not after the lost limit (30 s).
+do
+  fresh_state()
+  local save = { Image._in_tmux, Image._tmux_server_version_cmd, Image._tmux_version_cmd, Image._mark_seen, Image._mark_off }
+  Image._mark_seen, Image._mark_off = false, false
+  term.xtv = false                               -- no XTVERSION answer, as from tmux 3.0 and 3.1
+  Image._anim_mode = "replace"
+  -- a marker is wanted before the first frame (the UI's enter), and the medium is set by hand: the question the enter
+  -- asks is not answered and is cancelled by the medium set, so it never turns markers off
+  term.auto = false
+  Image._ui_changed("enter")
+  Image.set_medium("direct")
+  term.auto = true
+  reset()
+  -- (inside tmux from here: the picture is the first write that may ask the running tmux, a stand-in that is 3.1c)
+  Image._in_tmux = true
+  Image._tmux_server_version_cmd = { "sh", "-c", "echo 3.1c" }
+  Image._tmux_version_cmd = { "sh", "-c", "echo tmux 3.1c" }
+  local info0 = Image._acks_info()
+  local wanted0 = info0.wanted == true or (info0.mark or 0) > 0   -- a marker wanted, or on its way unanswered
+  local t0 = vim.uv.hrtime()
+  Image.request("ho5", GIF, opts_for({ mime = "image/gif" }))
+  Image.sync_view()
+  -- (at once: the stand-in tmux answers its version within tens of ms, and the picture goes when it does, not at
+  -- up.arm's next look 3 s later)
+  local up5 = wait(function() return Image.image_state("ho5") == "up" end, 5000)
+  local ms5 = (vim.uv.hrtime() - t0) / 1e6
+  chk("HO5 inside tmux 3.1c, with no backend attached and the medium set by hand, a replace-mode GIF's picture goes at once, not after the lost limit",
+      wanted0 == true and up5 == true and ms5 < 1500 and count_out("a=t,") >= 1,
+      ("a marker wanted or on its way at the start %s (precondition); up %s after %.0f ms (state %s), markers off %s, %d transmissions"):format(
+        tostring(wanted0), tostring(up5), ms5, tostring(Image.image_state("ho5")), tostring(Image._mark_off), count_out("a=t,")))
+  Image.release("ho5")
+  Image._anim_mode = nil
+  term.xtv = nil
+  Image._in_tmux, Image._tmux_server_version_cmd, Image._tmux_version_cmd = save[1], save[2], save[3]
+  Image._mark_seen, Image._mark_off = save[4], save[5]
+  fresh_state()
+end
+
+-- ══ HO6. a UI that enters gets a playing replace-mode GIF's picture first, then its frames ═
+-- The enter forgets what the terminal held (M._forget_uploads): the GIF's picture goes up again, behind a marker and with
+-- its own status request (R.send_picture), and its clock runs on. A frame of it written before the picture (the
+-- catch-up at the marker's answer, a tick) carries the whole picture, only for the picture, its first frame, to follow:
+-- on a slow link the picture then waited for that frame's answer and the next frame for the picture's, a round trip more
+-- before the GIF played again (stream_stop_screen.sh phase C: after fg no new frame for 12 s behind 25 KB/s on a busy
+-- host). Here the terminal answers no status request by itself (a slow link) and the frames' window holds one request
+-- (a frame as large as the window, as a 640 x 480 one is): the GIF waits for an answer when the UI enters, the picture
+-- is the first image write after the enter, no frame goes while its answer is out, and once it is answered the frames
+-- go on.
+do
+  fresh_state()
+  Image._anim_mode = "replace"
+  Image.request("ho6", GIF, opts_for({ mime = "image/gif" }))
+  Image.sync_view()
+  local up6 = up("ho6")
+  local f0 = Image._frames_sent or 0
+  local played = wait(function() return (Image._frames_sent or 0) >= f0 + 2 end, 5000)
+  -- a slow link from here: the status requests are answered by hand, one in flight at a time
+  Image._frame_window = 1
+  term.dsr = false
+  local h0 = Image._frames_held or 0
+  local waits = wait(function() return (Image._frames_held or 0) > h0 end, 3000)
+  Image._ui_changed("enter")
+  reset()
+  local frames0, pics0 = Image._frames_sent or 0, Image._pictures_sent or 0
+  local first   -- what the stream wrote first after the enter: "picture" or "frame"
+  wait(function()
+    if (Image._pictures_sent or 0) > pics0 then first = first or "picture" end
+    if (Image._frames_sent or 0) > frames0 then first = first or "frame" end
+    return first ~= nil
+  end, 3000)
+  -- (ticks of 80 ms go on meanwhile: a frame would go if one were let)
+  vim.wait(600, function() return false end, 10)
+  local frames_out = (Image._frames_sent or 0) - frames0
+  chk("HO6 after a UI enters, a playing replace-mode GIF's picture is its first write, and no frame goes while its answer is out",
+      up6 and played and waits and first == "picture" and frames_out == 0 and Image.image_state("ho6") == "up",
+      ("up %s, played %s, waiting at the enter %s; first %s, frames after the enter %d, pictures %d, state %s"):format(
+        tostring(up6), tostring(played), tostring(waits), tostring(first), frames_out, (Image._pictures_sent or 0) - pics0,
+        tostring(Image.image_state("ho6"))))
+  local on = wait(function()
+    if Image._acks_info().n > 0 then answer("\27[0n") end
+    return (Image._frames_sent or 0) > frames0 + frames_out
+  end, 3000)
+  chk("HO6 once the picture is answered the GIF plays on", on, ("frames after the enter %d"):format((Image._frames_sent or 0) - frames0))
+  term.dsr = nil
+  Image._frame_window = 64 * 1024
+  Image.release("ho6")
+  Image._anim_mode = nil
+  fresh_state()
+end
+
 -- ══ F. writes held: nothing, then only what is in view or near it (G3-109) ═
 do
   fresh_state()
@@ -1856,9 +1965,9 @@ do
   chk("F3 a direct upload waits for room in the terminal's window: of two, one is written and the other waits for its answer",
       first_writes == 1 and ups == 1, ("writes %d, up %d (f7 %s, f8 %s)"):format(first_writes, ups, tostring(Image.image_state("f7")),
         tostring(Image.image_state("f8"))))
-  -- (an upload of more than 64 KB is more than one segment, each with its own request: the terminal answers all of them)
-  for _ = 1, (Image._acks_info().up or { n = 1 }).n do answer("\27[0n") end
-  chk("F4 once the terminal answers, the other goes", wait(function() return Image.image_state("f7") == "up" and Image.image_state("f8") == "up" end, 5000))
+  -- (an upload of more than 64 KB is more than one segment, each with its own request: the terminal answers all of them,
+  -- and those of the other as it goes: fx.answer_until)
+  chk("F4 once the terminal answers, the other goes", fx.answer_until(function() return Image.image_state("f7") == "up" and Image.image_state("f8") == "up" end, 5000))
   -- an error while an upload that waited for room is taken in fails that
   -- image: it does not stay queued (here the counters are gone when it lands)
   Image.release("f7"); Image.release("f8")
@@ -5368,8 +5477,7 @@ vim.cmd("qa!")
   local up8 = (Image.image_state("z8a") == "up" and 1 or 0) + (Image.image_state("z8b") == "up" and 1 or 0)
   chk("Z8 an answer that names no object, asked in shared memory, waits for room in the terminal's window: one is written, the other waits",
       w8 == 1 and up8 == 1, ("writes %d, up %d"):format(w8, up8))
-  for _ = 1, (Image._acks_info().up or { n = 1 }).n do answer("\27[0n") end
-  chk("Z8a once the terminal answers, the other goes", wait(function() return Image.image_state("z8a") == "up" and Image.image_state("z8b") == "up" end, 5000))
+  chk("Z8a once the terminal answers, the other goes", fx.answer_until(function() return Image.image_state("z8a") == "up" and Image.image_state("z8b") == "up" end, 5000))
   answer("\27[0n")
   term.dsr = true
   Image._frame_window = 64 * 1024
@@ -7810,6 +7918,46 @@ do
           and (Image.stats().tmux_fence_resent or 0) == resent4 and transmissions() == tx4,
         vim.inspect({ up4, seen4, Image.stats().tmux_fence, transmissions(), tx4 }))
       Image.release("ts3c")
+      ts_end()
+    end
+
+    -- TS3d: a terminal that reads slowly: the redraw ended while the editor waited (a round passed tmux before the
+    -- limit) but the terminal answers that round only after the limit, when the first picture has gone. The round was
+    -- written before the picture went, so the redraw was over by then and what went after it passed: nothing is sent
+    -- again. The tree before sent every picture again (an earlier round of its kind was not seen), as on the GitHub
+    -- runner's slow link of the remote matrix (round 75 of 77 answered at 8501 ms, the limit 8000 ms)
+    if has then
+      ts_base(true)
+      Image._tfence_round_ms, Image._tfence_ms, Image._tfence_late_ms = 60, 600, 100
+      term.auto, term.reads = false, false
+      Image._tmux_settle(true, 1000)
+      local done5 = {}
+      Image._tmux_fence(function(v, how) done5 = { v = v, how = how } end)
+      -- (rounds are written while nothing comes back: the first ones dropped by the redraw, the last before the limit
+      -- passed it and waits in what the terminal has not read)
+      vim.wait(300)
+      local pre = fence_writes()
+      local qid
+      for _, x in ipairs(pre) do if not x.quiet then qid = x.id end end
+      local opened = wait(function() return done5.v ~= nil end, 3000) and done5.v == false
+      Image._tmux_settle(false)
+      ts_request("ts3d", 95)
+      local up5 = wait(function()
+        if #up.book > 0 then answer("\27[0n") end
+        return Image.image_state("ts3d") == "up"
+      end, 10000)
+      local tx5, resent5 = transmissions(), Image.stats().tmux_fence_resent or 0
+      -- the terminal has read on: its answer to that round comes now
+      if qid then answer(("\27_Gi=%d;OK\27\\"):format(qid)) end
+      local seen5 = wait(function() local t = Image.stats().tmux_fence or {}; return t.kind == "answered" end, 2000)
+      vim.wait(400)
+      local tf5 = Image.stats().tmux_fence or {}
+      chk("TS3d a round written before the limit and answered after the first picture went: seen late, nothing dropped, nothing sent again",
+        opened and up5 and tx5 >= 1 and seen5 and tf5.late == true and tf5.dropped == nil and tf5.round ~= nil and tf5.round < tf5.rounds
+          and (Image.stats().tmux_fence_resent or 0) == resent5 and transmissions() == tx5 and Image.image_state("ts3d") == "up",
+        vim.inspect({ opened = opened, up = up5, qid = qid, fence = tf5, resent = { resent5, Image.stats().tmux_fence_resent },
+                      tx = { tx5, transmissions() } }))
+      Image.release("ts3d")
       ts_end()
     end
 

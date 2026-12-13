@@ -239,7 +239,9 @@ fo_run() {
   fi
   if [ -z "$err" ]; then
     if [ "$kind" = nb ]; then
-      fo_wait_mark "$rd/marks.txt" ready "$FO_READY_CAP" || err="no ready within $FO_READY_CAP s"
+      # (a run with no ready keeps the screen it ended on: the verdict prints what held it, a prompt say)
+      fo_wait_mark "$rd/marks.txt" ready "$FO_READY_CAP" \
+        || { err="no ready within $FO_READY_CAP s"; tmux capture-pane -t "=$S:" -p > "$rd/screen.txt" 2>/dev/null; }
     else
       sleep 0.3
     fi
@@ -296,7 +298,7 @@ PY
     [ "${JNV_FASTOPEN_TARGET:-0}" = 1 ] && args+=(--target)
     [ "${JNV_FASTOPEN_DECIDE:-0}" = 1 ] && args+=(--decide)
     out="$WORK/verdict-$name-$more.txt"
-    python3 -I "$FO_PY" verdict "${args[@]}" > "$out" 2>&1
+    python3 -I "$FO_PY" verdict ${args[@]+"${args[@]}"} > "$out" 2>&1
     rc=$?
     sed "s/^/  $name /" "$out"
     if [ "$rc" -eq 3 ] && [ "$more" -lt "$FO_MORE" ]; then

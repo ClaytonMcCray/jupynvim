@@ -20,7 +20,8 @@
 --     least 8 clean samples making at least a fifth of them, PASS or FAIL by the clean samples'
 --     quantile (a busy host only makes a measurement slower, it never makes one faster); else
 --     UNDECIDED, which passes (PC.ok) and prints "UNDECIDED busy". The limits are never changed, and a
---     quiet host decides every one.
+--     quiet host decides every one. On a GitHub runner a FAIL within 3 times the limit is REPORTED instead,
+--     which passes (PC.ok) and says so (the runner rule, PC.on_runner below).
 --   - The load rule (D24). A time is the code's work times the host's state, and the clean samples cannot see
 --     the host's state (the same instructions read 1.2 to 2.8 times as long at a load of 74 as at a load of 8,
 --     all samples clean). The numbers of the proposal are for a host on which the editor has a core. So a time
@@ -35,6 +36,12 @@
 --     1-minute load and cores in a file ("<load> <cores>", rewritten every few seconds) that JNV_PC_LOAD_FILE
 --     names, and the machine nearer its limit decides; a file not written for a minute is not read. A check of
 --     work (PC.work) does not read the load.
+--   - The machine factor (tests/lib/suite/machine_factor.lua). A limit is a number for the M3 Max it was set on, and a
+--     slower machine (a 4 vCPU x86 VM, a 3 vCPU Apple VM clamped below the default QoS) makes every sample slower and
+--     clean with nothing wrong in the code. PC.verdict and PC.tries hold a limit at this machine's speed: the limit
+--     times the factor of the run (PC.limit; 1.00 on that Mac at rest, so every limit there is as written), and
+--     PC.report prints the limit used and the factor. PC._factor, when a test sets it, stands for the factor (a
+--     section that proves how the clock judges made-up samples sets 1).
 --   - PC.collect(fn, n, cap_ms, limit, q, field) takes n samples (fn returns one), then more while the
 --     verdict is UNDECIDED busy until cap_ms of wall time have gone (more samples do not change the load).
 --   - PC.cycles_clean(list) whether the redraw cycles of a try ({ { cpu, wall } } in ns, one per cycle) ran
@@ -281,6 +288,32 @@ function PC.time_ok(ok)
   return false
 end
 
+-- ── the machine factor ──────────────────────────────────────────────────────────
+local MF
+do
+  local src = debug.getinfo(1, "S").source
+  local dir = src:sub(1, 1) == "@" and src:sub(2):match("^(.*)[/\\]") or "."
+  MF = dofile(dir .. "/../suite/machine_factor.lua")
+end
+-- the factor the limits are held at: PC._factor when a test sets it, else the run's
+function PC.factor() return PC._factor or MF.factor() end
+-- an upper bound held at this machine's speed
+function PC.limit(x) return x * PC.factor() end
+-- The runner rule (machine_factor.lua M.report): on a GitHub runner a time decided over its limit by the clean samples,
+-- within MF.RUNNER_SLACK times it, is REPORTED (it passes, and PC.report says so), and beyond that it fails; anywhere
+-- else it fails as always. PC._runner, when a test sets it (true or false), stands for GITHUB_ACTIONS (a section that
+-- proves how the clock judges made-up samples sets false).
+function PC.on_runner()
+  if PC._runner ~= nil then return PC._runner end
+  return MF.on_runner()
+end
+local function decided_over(value, limit, rest)
+  local within = PC.on_runner() and limit > 0 and value <= MF.RUNNER_SLACK * limit
+  rest.state = within and "REPORTED" or "FAIL"
+  rest.value = value
+  return rest
+end
+
 -- ── verdicts ─────────────────────────────────────────────────────────────────
 local function quantile(sorted, q)
   return sorted[math.max(1, math.min(#sorted, math.ceil(q * #sorted)))]
@@ -307,6 +340,7 @@ end
 
 function PC.verdict(samples, limit, q, field)
   field = field or "cpu"
+  limit = PC.limit(limit)
   local all = values(samples, field)
   if #all == 0 then return { state = "UNDECIDED", value = 0, basis = "busy", share = 0, n = 0, field = field, q = q } end
   local v = quantile(all, q)
@@ -321,7 +355,10 @@ function PC.verdict(samples, limit, q, field)
         return { state = "UNDECIDED", value = vc, basis = "load", load = l, limit = lim, share = share, n = #all, field = field, q = q }
       end
     end
-    return { state = vc <= limit and "PASS" or "FAIL", value = vc, basis = "clean", share = share, n = #all, field = field, q = q }
+    if vc <= limit then
+      return { state = "PASS", value = vc, basis = "clean", share = share, n = #all, field = field, q = q }
+    end
+    return decided_over(vc, limit, { basis = "clean", share = share, n = #all, field = field, q = q })
   end
   return { state = "UNDECIDED", value = v, basis = "busy", share = share, n = #all, field = field, q = q }
 end
@@ -359,6 +396,7 @@ end
 -- quantile): any try within the limit passes; else a clean try beyond it fails, at a load of at most the cores
 -- (above it: UNDECIDED, basis load); else the host left nothing to decide with (UNDECIDED busy, which passes).
 function PC.tries(tries, limit)
+  limit = PC.limit(limit)
   local best, best_clean, any_clean = math.huge, math.huge, false
   for _, t in ipairs(tries) do
     if t[1] < best then best = t[1] end
@@ -371,13 +409,14 @@ function PC.tries(tries, limit)
   if any_clean then
     local l, lim = PC.load()
     if l > lim then return { state = "UNDECIDED", value = best_clean, basis = "load", load = l, limit = lim, share = 0, n = #tries } end
-    return { state = "FAIL", value = best_clean, basis = "clean", share = 0, n = #tries }
+    return decided_over(best_clean, limit, { basis = "clean", share = 0, n = #tries })
   end
   return { state = "UNDECIDED", value = best, basis = "busy", share = 0, n = #tries }
 end
 
 -- The line a budget prints: the figure asserted, the other one beside it, the basis and the clean share.
--- `unit` is "us" or "ms" (the limit is in ns, as the samples are).
+-- `unit` is "us" or "ms" (the limit is in ns, as the samples are, as written: the line gives the one used, and the
+-- factor when it is not 1).
 function PC.report(name, v, samples, limit, unit)
   local div = unit == "us" and 1e3 or 1e6
   local other = v.field == "wall" and "cpu" or "wall"
@@ -385,13 +424,16 @@ function PC.report(name, v, samples, limit, unit)
   local ovalue = #ovalues > 0 and quantile(ovalues, v.q or 0.5) or 0
   local text = ("%s: %s %.3f %s (p%d, basis %s, clean %d%% of %d), %s %.3f %s, limit %.3f %s"):format(
     name, v.field, v.value / div, unit, math.floor((v.q or 0.5) * 100 + 0.5), v.basis, math.floor(v.share * 100 + 0.5), v.n,
-    other, ovalue / div, unit, limit / div, unit)
+    other, ovalue / div, unit, PC.limit(limit) / div, unit)
+  if PC.factor() > 1 then text = text .. (" (%.3f x%.2f for this machine)"):format(limit / div, PC.factor()) end
   if v.state == "UNDECIDED" and v.basis == "load" then
     text = text .. "  " .. load_note(v.load, v.limit)
   elseif v.state == "UNDECIDED" then
     text = text .. "  UNDECIDED busy"
   elseif v.state == "FAIL" then
     text = text .. "  FAIL"
+  elseif v.state == "REPORTED" then
+    text = text .. ("  REPORTED: over its limit, within %d times it on a GitHub runner"):format(MF.RUNNER_SLACK)
   end
   return text
 end

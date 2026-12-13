@@ -133,6 +133,16 @@ for r in rows(raw):
 PY
 }
 
+# pane_run NAME COMMAND: COMMAND run by the pane's shell, typed as `sh FILE` with FILE in $WORK holding it. A line
+# typed before the shell has started its line editor goes through the terminal's canonical mode, which keeps at most
+# MAX_CANON bytes (1024 on macOS): the launch line with a GitHub runner's PATH (about 900 bytes, which mask_text and
+# mask_land put in front of their own bin) was cut there, the shell ran its pieces ("syntax error near unexpected
+# token") and the editor never started. The typed line stays short whatever COMMAND holds.
+pane_run() {
+  printf '%s\n' "$2" > "$WORK/launch_$1.sh"
+  tmux send-keys -t "$S" "sh $WORK/launch_$1.sh" Enter
+}
+
 run_case() {
   local name="$1" setup="$2" envs="$3" out="$WORK/out_$1"
   mkdir -p "$out"
@@ -142,7 +152,7 @@ run_case() {
   rm -f "$WORK/poll"
   tmux new-session -d -s "$S" -x 120 -y 40
   tmux set-option -t "$S" status off
-  tmux send-keys -t "$S" "cd $WORK && $envs XDG_STATE_HOME=$WORK/state nvim -u $WORK/init.lua nb.ipynb" Enter
+  pane_run "$name" "cd $WORK && $envs XDG_STATE_HOME=$WORK/state nvim -u $WORK/init.lua nb.ipynb"
   local ready=0 i up
   for i in $(seq 1 90); do
     pause 1
@@ -198,7 +208,7 @@ run_switch() {
   rm -f "$WORK/poll"
   tmux new-session -d -s "$S" -x 120 -y 40
   tmux set-option -t "$S" status off
-  tmux send-keys -t "$S" "cd $WORK && XDG_STATE_HOME=$WORK/state nvim -u $WORK/init.lua nb.ipynb" Enter
+  pane_run "$name" "cd $WORK && XDG_STATE_HOME=$WORK/state nvim -u $WORK/init.lua nb.ipynb"
   local i up ready=0
   for i in $(seq 1 90); do
     pause 1
@@ -298,15 +308,25 @@ LUA
   tmux new-session -d -s "$S" -x 120 -y 40
   tmux set-option -t "$S" status off
   # (a data folder of the case's own: the fonts folder of one case is never another's)
-  tmux send-keys -t "$S" "cd $WORK && $envs XDG_STATE_HOME=$WORK/state XDG_DATA_HOME=$WORK/data_$name nvim -u $WORK/init.lua nb.ipynb" Enter
+  # (the exit status is printed after it, so a run whose editor ended early shows why in the pane's history)
+  pane_run "$name" "cd $WORK && $envs XDG_STATE_HOME=$WORK/state XDG_DATA_HOME=$WORK/data_$name nvim -u $WORK/init.lua nb.ipynb; echo \"nvim exited \$?\""
   local i ready=0
-  for i in $(seq 1 90); do
+  # 90 looks, held at the machine factor (a clamped runner draws more slowly)
+  for i in $(seq 1 "$(jnv_mf_scale 90)"); do
     pause 1
     tmux send-keys -t "$S" Escape ":lua __poll()" Enter
     pause 0.3
     if [ -f "$WORK/poll" ] && [ "$(cut -d' ' -f1 "$WORK/poll")" -ge 1 ]; then ready=1; break; fi
   done
-  [ "$ready" = 1 ] || fail_later "$name: the picture never came up"
+  if [ "$ready" != 1 ]; then
+    fail_later "$name: the picture never came up"
+    # what the case saw, for a run whose screens are not kept: the screen, the editor's messages, the poll, the fetches
+    echo "EVIDENCE $name: poll '$(cat "$WORK/poll" 2>/dev/null)', curl calls: $(wc -l < "$WORK/curl.log" 2>/dev/null || echo 0)"
+    tmux capture-pane -p -S - -t "$S" | grep -v '__poll()' | sed -n '1,40p' | sed "s/^/EVIDENCE $name history: /"
+    tmux send-keys -t "$S" Escape ":redir! > $WORK/messages.txt | silent messages | redir END" Enter
+    pause 1
+    sed -n '1,30p' "$WORK/messages.txt" 2>/dev/null | sed "s/^/EVIDENCE $name messages: /"
+  fi
   if [ "$name" = mask_land ]; then
     ready=0
     for i in $(seq 1 60); do
@@ -339,7 +359,7 @@ LUA
 }
 
 WANT=("$@")
-want() { [ ${#WANT[@]} -eq 0 ] || [[ " ${WANT[*]} " == *" $1 "* ]]; }
+want() { [ ${#WANT[@]} -eq 0 ] || [[ " ${WANT[*]+"${WANT[*]}"} " == *" $1 "* ]]; }
 # a terminal that speaks no Kitty graphics: none of the variables the plugin looks for
 NOKITTY="env -u KITTY_WINDOW_ID -u GHOSTTY_RESOURCES_DIR -u GHOSTTY_BIN_DIR -u GHOSTTY_SURFACE_ID TERM_PROGRAM=tmux TERM=screen"
 want renderer && run_case renderer ', image_renderer = "text"' ""
@@ -347,6 +367,6 @@ want plain && run_case plain '' "$NOKITTY"
 want nokitty && run_case nokitty ', image_renderer = "placeholder"' "$NOKITTY"
 want switch && run_switch
 want mask_ph && run_mask mask_ph ', image_renderer = "placeholder", fetch_fonts = false' ""
-want mask_text && run_mask mask_text ', image_renderer = "text"' "PATH=$WORK/bin:$PATH"
-want mask_land && run_mask mask_land ', image_renderer = "text"' "PATH=$WORK/bin:$PATH"
+want mask_text && run_mask mask_text ', image_renderer = "text"' "PATH='$WORK/bin:$PATH'"
+want mask_land && run_mask mask_land ', image_renderer = "text"' "PATH='$WORK/bin:$PATH'"
 finish "image text screen"

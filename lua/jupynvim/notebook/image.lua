@@ -1520,6 +1520,8 @@ function M._tmux_version(str)
   else
     M._mark_off, mark_wanted = true, false
   end
+  -- what waited behind the marker goes now (a picture in upload_q, a gif's frame), not at up.arm's next look
+  if M._catch_up then pcall(M._catch_up) end
 end
 local tmux_asked = false
 local function ask_tmux_version()
@@ -1771,14 +1773,21 @@ local function in_flight() return #acks > 0 or mark_due > 0 or #R.up.book > 0 en
 -- How long a drain waits: at least M._ack_timeout_ms, and on a slow link long
 -- enough for everything in flight to be read, each request taking as long as
 -- the longest wait for an answer seen in the session (M._link_quiet, kept
--- across the resets of the books) and the marker one more, at most the lost
+-- across the resets of the books) and the marker one more, and one more
+-- again for what was written after the last request (the UI's own screen:
+-- the command line of a :detach, the redraw) and for a request in flight
+-- that needs longer than any measured (a larger frame), at most the lost
 -- limit. A frame that needs seconds to reach the terminal (115 KB over a
 -- 25 KB/s link) is still read before the UI stops, also the first one after a
--- resume or an attach, so its answer does not reach the shell. A drain ends
--- with the last answer, so a faster link than the one measured costs nothing.
+-- resume or an attach, so its answer does not reach the shell. (With the
+-- requests alone the wait had no room: once the picture of a gif was in the
+-- books, the longest wait was one frame's, 4.4 s at 25 KB/s, and a frame in
+-- flight at a :detach that took 4.5 s left its answer and the UI's own DA1
+-- answer to the shell.) A drain ends with the last answer, so a faster link
+-- than the one measured costs nothing.
 local function drain_limit()
   local n = #acks + #R.up.book + (mark_due > 0 and 1 or 0)
-  return math.max(M._ack_timeout_ms, math.min(lost_limit(), n * M._link_quiet))
+  return math.max(M._ack_timeout_ms, math.min(lost_limit(), (n + 1) * M._link_quiet))
 end
 local function drain_acks(ask)
   if not expect_answers() then return end
@@ -1999,6 +2008,17 @@ end
 -- (no ghost/double rendering).
 local function send_frame(p)
   local frame = p.frames[p.frame_idx]
+  -- A replace-mode GIF whose picture is not up (a UI that entered or a clear-all forgot it, M._forget_uploads): the
+  -- picture goes up again first, and the frames wait for it (its upload starts the clock again, placed in
+  -- M._on_prepared). A frame before it carries the whole picture only for the picture, the first frame, to follow: on
+  -- the paced stream the picture then waited for that frame's answer and the next frame for the picture's, a round trip
+  -- more before the GIF played again (after fg behind a 25 KB/s link, a frame of 115 KB: 6 s on a busy host), and the
+  -- GIF went back a step.
+  if p.kind == "replace" and p.state ~= "up" then
+    M._frames_held = (M._frames_held or 0) + 1
+    mark_waiting(p)
+    return
+  end
   -- an upload is open: nothing goes between its chunks, and the frame is not queued behind it (it waits, as for want of room)
   if R.up.cur then
     M._frames_held = (M._frames_held or 0) + 1
@@ -3805,6 +3825,41 @@ local function send_upload(img, bytes, direct, job)
   return tty_write(bytes, "upload", { prewrapped = true, img = img })
 end
 
+-- The first frame of a replace-mode animation, its picture, on the paced stream (Neovim 0.12, the editor encodes): as
+-- large as a frame (106 KB for a 640 x 480 gif), so it goes as a frame goes (send_frame). The books are settled with a
+-- marker first, it is written only while the stream window has room for it (frame_room: no marker wanted or on its
+-- way, no upload open or unread, room for its bytes), and its status request goes in the frames' books right after it.
+-- So its request is answered in order: a status answer read while a marker is due pays nothing, a marker's answer
+-- pays only what was written before it, and no upload's request comes between. The frames after it wait for its
+-- answer, and a drain before the UI stops waits for it. Written with no request (as it was), the drain of a :detach
+-- ended at the answer of a frame written before it while the picture was still on its way over a slow link, and the
+-- UI's own DA1 came behind it, after the UI's wait: its answer reached the shell (a :detach soon after fg or an attach,
+-- which send the picture again). true: written; nil: it waits in upload_q for an answer (or the lost limit, up.arm)
+-- to make room; false: the writes are held.
+function R.send_picture(job)
+  local img = job.img
+  if writes_held() then return false end
+  -- (inside tmux the running tmux is asked its version first, as a frame and an upload ask it: before 3.2 it answers
+  -- no marker, and with no local backend attached and a medium set by hand nothing else would ask, so the picture
+  -- would wait for the marker's lost limit, 30 s)
+  ask_tmux_version()
+  if mark_wanted and not M._mark_off then
+    in_send = true; send_marker(); in_send = false
+  end
+  if not frame_room(#job.bytes) then
+    R.up.arm()
+    return nil
+  end
+  if img.renderer == "kitty" then
+    kitty_call_async("kitty_transmit_only", { image_id = img.image_id, png_b64 = job.bytes })
+  else
+    kitty_call_async("kitty_transmit_virtual", { image_id = img.image_id, png_b64 = job.bytes, cols = img.box.cols, rows = img.box.rows })
+  end
+  tty_write(DSR, "pace", { bytes = #job.bytes })
+  M._pictures_sent = (M._pictures_sent or 0) + 1   -- (for :JupynvimRenderStats and the screens, as M._frames_sent)
+  return true
+end
+
 -- ── placeholder text ──
 
 -- The placeholder rows of an image of `box` (cols x rows cells) with image
@@ -5508,7 +5563,17 @@ function M._on_prepared(img, res, m)
   end
   if res.kind == "replace" then
     -- replace mode: the first frame goes up as a PNG of the canvas (the kitty renderer places it at the
-    -- screen position it is given, so only the image goes: no virtual placement)
+    -- screen position it is given, so only the image goes: no virtual placement). On the paced stream it goes as a
+    -- frame does, and waits for room as one (send_picture)
+    if lua_encodes() and ui_send_target() and not writes_held() then
+      local job = { img = img, bytes = first.bytes, picture = true, after = placed }
+      local r = R.send_picture(job)
+      if r == nil then
+        upload_q[#upload_q + 1] = job
+        return
+      end
+      return placed(r)
+    end
     if img.renderer == "kitty" then
       kitty_call_async("kitty_transmit_only", { image_id = img.image_id, png_b64 = first.bytes })
     else
@@ -5528,9 +5593,9 @@ function M._on_prepared(img, res, m)
 end
 
 -- Uploads that waited for room go as the terminal makes it, in the order they were asked: a single direct
--- upload ({ img, bytes, after }) or an animation's frames ({ img, list, i, after }: each { bytes, direct },
--- the object ones at once, the direct ones when the window has room; after(true) when the last was
--- written, after(false) when the writes were held).
+-- upload ({ img, bytes, after }), an animation's frames ({ img, list, i, after }: each { bytes, direct },
+-- the object ones at once, the direct ones when the window has room) or a replace-mode picture ({ img, bytes,
+-- picture, after }, send_picture); after(true) when the last was written, after(false) when the writes were held).
 local function drain_upload_q()
   while upload_q[1] do
     local u = upload_q[1]
@@ -5539,6 +5604,11 @@ local function drain_upload_q()
       if R.up.cur and R.up.cur.job == u then R.up.cut("gone", true) end
       table.remove(upload_q, 1)
       if u.img.uploading == u then u.img.uploading = nil end
+    elseif u.picture then
+      local r = R.send_picture(u)
+      if r == nil then return end   -- no room yet: it waits, and what is behind it
+      table.remove(upload_q, 1)
+      guarded(u.img, u.after, r)
     elseif u.list then
       local r = true
       while u.i <= #u.list do
@@ -5810,8 +5880,8 @@ function M._forget_uploads(since)
     if ((img.state == "up" and not img.text_rows) or img.state == "queued")
         and (since == nil or img.state == "queued" or (img.up_at or 0) >= since) then
       if img.job then pcall(Job().cancel, img.job); img.job = nil end
-      -- (an animation's clock runs on: each of its frames carries the whole
-      -- picture, and the upload that follows puts the first one back)
+      -- (an animation's clock runs on, and its frames wait until the upload
+      -- that follows has put its picture back: send_frame)
       if img.state == "up" then note_used(img, -(img.bytes or 0)) end
       A.down(img)
       img.uploading = nil
@@ -6539,8 +6609,10 @@ end
 -- slowly is waited for) or M._tfence_quiet_ms (else: the terminal may be on another machine behind ssh, which takes
 -- tmux's output at once, another pane may have the focus, or the terminal may draw no picture at all, as under mosh)
 -- the first picture goes anyway, and rounds go on (every M._tfence_late_ms, up to M._tfence_cap_ms from the start,
--- while pictures are drawn): a round seen then while an earlier one of its kind was not says that the redraw still
--- waited after the picture went, so what was sent since counts as not sent and goes again.
+-- while pictures are drawn): a round written after the picture went and seen while an earlier one of its kind was not
+-- says that the redraw may still have waited when the picture went, so what was sent since counts as not sent and goes
+-- again. A round written before the picture went says the redraw was over by then, however late it is seen (a
+-- terminal that reads slowly answers late): what went after it passed too, and nothing goes again.
 -- No fence where nothing could be dropped or nothing is drawn (R.tf_skip). The ids of both kinds lie in
 -- 0x4d4e00..0x4d4fff, which the screen tests' checkers tell from the medium question (tests/lib/vkitty/checks.py).
 M._tfence_round_ms, M._tfence_ms, M._tfence_quiet_ms, M._tfence_late_ms, M._tfence_cap_ms = 100, 8000, 300, 500, 15000
@@ -6686,15 +6758,20 @@ function R.tf_answer(qid)
   R.tf_seen(f, e.r, e.kind, e.kind == "answered" and "the terminal answered the fence" or "the terminal read the fence")
 end
 
--- A round is seen. Before the first picture went: it goes now. After: when an earlier round of the same kind was not
--- seen (and could have been: an answered one whose answer did not go to another pane), the redraw still waited after
--- the picture went, and what was sent since then may have been dropped: it counts as not sent and goes again.
+-- A round is seen. Before the first picture went: it goes now. After: when the round was written after the picture
+-- went (or in the same turn of the loop, after it) and an earlier round of the same kind was not seen (and could have
+-- been: an answered one whose answer did not go to another pane), the redraw may still have waited when the picture
+-- went, and what was sent since then may have been dropped: it counts as not sent and goes again. A round written
+-- before the picture went proves the redraw over by then: nothing is sent again. (Before, such a round seen late sent
+-- every picture again: the slow link of the remote matrix on a GitHub runner, whose terminal answered round 75 of 77,
+-- written before the limit, after it.)
 function R.tf_seen(f, r, kind, how)
   if R.tf ~= f then return end
   local late, dropped, nth = f.opened, false, 0
+  local after = late and r.at >= f.opened_at
   for k, x in ipairs(f.rounds) do
     if x == r then nth = k; break end
-    if late and ((kind == "answered" and x.qid and not x.void) or (kind == "quiet" and x.name and not x.read)) then dropped = true end
+    if after and ((kind == "answered" and x.qid and not x.void) or (kind == "quiet" and x.name and not x.read)) then dropped = true end
   end
   -- (round: which of the rounds written so far was seen first; the ones before it were dropped or not seen)
   M._tf_last = { how = how, kind = kind, ms = math.floor(now_ms() - f.t0), round = nth, rounds = #f.rounds,

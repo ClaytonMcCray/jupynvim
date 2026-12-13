@@ -261,10 +261,10 @@ def saturated_s(procs, ia, ib):
     return sat if seen else None
 
 
-def host_window(procs, a, b):
+def host_window(procs, a, b, factor=1.0):
     """host_window_real, except that JNV_STREAM_FORCE_BUSY=1 reads every window busy (see the module's
     docstring): busy, with the numbers the window has (zeros when it has none)."""
-    w = host_window_real(procs, a, b)
+    w = host_window_real(procs, a, b, factor)
     if os.environ.get("JNV_STREAM_FORCE_BUSY") == "1":
         w = dict(w, busy=True)
         w.setdefault("wall", 0.0)
@@ -273,14 +273,17 @@ def host_window(procs, a, b):
     return w
 
 
-def host_window_real(procs, a, b):
+def host_window_real(procs, a, b, factor=1.0):
     """What the host did to the processes of the run between mark a and mark b: the first
     reading tagged a and the first tagged b (for b == "e" with none, the last reading).
     Returns wall (s), wait (summed growth of the seconds the processes waited for a CPU, over
     the pids read at both ends), saturated (s, saturated_s), limit (s), known (some pid was
     read at both ends) and busy (known, and the wait or the saturated time is above the
     limit; with no idle shares the wait decides alone). A mark with no reading, or a platform
-    without counters, gives known False and busy False."""
+    without counters, gives known False and busy False. FACTOR is the machine factor a check
+    whose own limit is held at it passes (tests/lib/suite/machine_factor.py): the limit is
+    held at it too, as the run's processes need that much more CPU on that machine, and so
+    wait for one that much more with nothing else on it (1, the default: as written)."""
     if not procs or any(r.get("unknown") for r in procs):
         return {"known": False, "busy": False}
     ia = next((i for i, r in enumerate(procs) if r.get("m") == a), None)
@@ -294,7 +297,7 @@ def host_window_real(procs, a, b):
     pa, pb = ra.get("p") or {}, rb.get("p") or {}
     both = [k for k in pa if k in pb]
     wait = sum(pb[k][1] - pa[k][1] for k in both)
-    limit = BUSY_SHARE * wall + BUSY_SLACK
+    limit = (BUSY_SHARE * wall + BUSY_SLACK) * max(1.0, factor)
     known = bool(both)
     sat = saturated_s(procs, ia, ib)
     return {"wall": wall, "wait": wait, "saturated": sat, "limit": limit, "known": known,
@@ -814,6 +817,18 @@ def self_test():
         stream_sampler.ps_children = real_ps
     check("H9b the process tree from one ps: a failed ps keeps the set, an answer adds the descendants",
           ps_failed == {1, 9} and ps_found == {1, 2, 3, 9}, "%r %r" % (ps_failed, ps_found))
+    # H9d the schedule: a round on time keeps it, one a little late too, and one that ran late (the sampler
+    # waited for a CPU) moves the next round to a whole round after it, never at once: a round taken at once
+    # covered under a millisecond, with no CPU tick in it and so no idle share (the H9c failure on a busy host)
+    rs = stream_sampler.ROUND_S
+    on_time = stream_sampler.next_round(10.0, 10.0)
+    a_bit = stream_sampler.next_round(10.0, 10.0 + rs * 0.4)
+    stalled = stream_sampler.next_round(10.0, 10.0 + rs * 3.2)
+    check("H9d the sampler's schedule: on time and a little late it keeps its rounds, after a stall the next "
+          "round is a whole round later, so no round covers less than half a round",
+          abs(on_time - (10.0 + rs)) < 1e-9 and abs(a_bit - (10.0 + rs)) < 1e-9
+          and abs(stalled - (10.0 + rs * 4.2)) < 1e-9,
+          "%r %r %r (round %r)" % (on_time, a_bit, stalled, rs))
     # the sampler itself, for a few rounds, following this process: it finds
     # its own process as this one's child (the live look at the tree), and
     # every round has the host's idle share where the platform tells it

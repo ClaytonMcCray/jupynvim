@@ -13,12 +13,14 @@ name: web-engine
 # a user does (:JupynvimWeb install from Neovim 0.11.5), renders through
 # it, runs the scale and viewport tests on it, and checks that on Ubuntu
 # as it ships its start reports the browser sandbox that cannot start.
-# During each Linux job's engine suite the only name server is one of the
+# During each Linux job's E45 step the only name server is one of the
 # job's own (tests/container/web/resolver.pl: every name NXDOMAIN, each one
 # logged, JNV_DNS_LOG), so E45 sees every name an engine asks: each
 # engine's E45 line must show it seeing the control's names and none of
 # a page without the network. Everything is built before it starts, and
-# the system's resolver is back right after.
+# the system's resolver is back right after: on the Ubuntu host it is
+# held for that one step only, since the runner needs names to reach
+# GitHub (Debian's is inside its own container).
 
 on:
   push:
@@ -51,7 +53,10 @@ jobs:
   linux:
     name: linux (webkitgtk, chrome)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Above the steps' own limits (the builds about 5 minutes, the engine
+    # suite 40, E45 and the headless pass about 1 each, fetch 45): a step
+    # that hangs meets its limit first, and the job keeps its log.
+    timeout-minutes: 95
     steps:
       - uses: actions/checkout@v7
 
@@ -73,6 +78,17 @@ jobs:
         working-directory: core
         run: cargo test --release -p jupynvim-web --no-run
 
+      # The machine factor of the timed budgets (core/web/tests/timing.rs
+      # through tests/lib/suite/machine_factor.rs), measured as the suite
+      # measures it, by the Neovim tests/ci/provision.sh pins: without it a
+      # job with no Neovim held every budget as written on a runner 1.2 to
+      # 4.3 times slower than the Mac they were set on. On a runner a budget
+      # missed by at most 3 times is reported, not failed (the runner rule).
+      - name: the machine factor
+        timeout-minutes: 5
+        shell: bash
+        run: bash tests/ci/measure_factor.sh "$RUNNER_TEMP/mf" >> "$GITHUB_ENV"
+
       # Ubuntu 24.04 lets only programs with an AppArmor profile make user
       # namespaces, so WebKit's sandbox cannot start here: this line shows
       # the reason users on such hosts get.
@@ -80,6 +96,24 @@ jobs:
         working-directory: core
         run: xvfb-run -a target/release/jupynvim-web --probe --start --chrome /usr/bin/google-chrome
 
+      # The whole step takes about 15 minutes (the same executables in
+      # Debian 13 on arm64: unit tests 2 s, client 30 s, engines 709 s,
+      # raw_protocol 12 s, timing 122 s). A case that hangs then fails this
+      # step at its own limit, well inside the job's, so the job ends
+      # normally and its log (each line timed, with the cases running over
+      # 60 seconds) is kept: a job cancelled at its limit keeps no log.
+      - name: engine suite
+        working-directory: core
+        timeout-minutes: 40
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # (E45 runs in its own step below, with the job's name server)
+          xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,chrome JUPYNVIM_CHROME=/usr/bin/google-chrome cargo test --release -p jupynvim-web -- --skip e45_network_false_asks_no_name
+
+      # The job's own name server comes after the engine suite and stays only for
+      # the E45 step: while it answers every name NXDOMAIN, the runner itself
+      # cannot reach GitHub, and held for the whole suite (13 minutes) the
+      # hosted runner lost its server ("lost communication") in later steps.
       - name: the job's own name server
         run: |
           sudo cp -P /etc/resolv.conf "$RUNNER_TEMP/resolv.conf.keep"
@@ -92,12 +126,6 @@ jobs:
           sudo env JNV_DNS_SECS=3600 sh -c 'nohup perl tests/container/web/resolver.pl "$1" > "$2" 2>&1 & echo $! > "$3"' sh \
             "$RUNNER_TEMP/dns.log" "$RUNNER_TEMP/resolver.out" "$RUNNER_TEMP/resolver.pid"
           echo "JNV_DNS_LOG=$RUNNER_TEMP/dns.log" >> "$GITHUB_ENV"
-
-      - name: engine suite
-        working-directory: core
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,chrome JUPYNVIM_CHROME=/usr/bin/google-chrome cargo test --release -p jupynvim-web
 
       - name: E45 with the job's name server
         working-directory: core
@@ -135,9 +163,16 @@ jobs:
       # unpacked or run), a render through it from Lua, then E32, E33 and
       # E34 (the scale and viewport rules) on the fetched build, and its
       # start on Ubuntu as it ships (the browser sandbox's reason). Pushed
-      # runs only: it downloads from Google.
+      # runs only: it downloads from Google. The same commands in Ubuntu
+      # 24.04 containers took about a minute on arm64 and three on x86_64
+      # (emulated): each part has a limit of its own (timeout names the
+      # one it ends; fetch_check's is above its own waits, 900 s for the
+      # install and 60 s for the render; every download is bounded), and
+      # the step one above their sum, so a hang fails the step with its
+      # log kept.
       - name: fetch
         if: github.event_name == 'push'
+        timeout-minutes: 45
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -147,11 +182,12 @@ jobs:
           tar_name=nvim-linux-x86_64.tar.gz
           rel=https://github.com/neovim/neovim/releases/download/v0.11.5
           mkdir -p "$nv"
-          curl --proto '=https' --proto-redir '=https' -fsSL -o "$nv/$tar_name" "$rel/$tar_name"
-          if curl --proto '=https' --proto-redir '=https' -fsSL -o "$nv/shasum.txt" "$rel/shasum.txt"; then
+          get() { curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 60 --retry 1 --retry-delay 2 "$@"; }
+          get -o "$nv/$tar_name" "$rel/$tar_name"
+          if get -o "$nv/shasum.txt" "$rel/shasum.txt"; then
             want=$(awk -v f="$tar_name" '$2 == f || $2 == "*" f { print $1 }' "$nv/shasum.txt")
           else
-            want=$(gh api repos/neovim/neovim/releases/tags/v0.11.5 --jq ".assets[] | select(.name == \"$tar_name\") | .digest" | sed 's/^sha256://')
+            want=$(timeout --verbose 60 gh api repos/neovim/neovim/releases/tags/v0.11.5 --jq ".assets[] | select(.name == \"$tar_name\") | .digest" | sed 's/^sha256://')
           fi
           got=$(sha256sum "$nv/$tar_name" | cut -d' ' -f1)
           echo "Neovim v0.11.5 $tar_name: want ${want:-none}, got $got"
@@ -160,18 +196,23 @@ jobs:
           tar -xzf "$nv/$tar_name" -C "$nv"
           x="$RUNNER_TEMP/xdg"
           mkdir -p "$x/config" "$x/data" "$x/state" "$x/cache"
-          env -u JUPYNVIM_CHROME XDG_CONFIG_HOME="$x/config" XDG_DATA_HOME="$x/data" XDG_STATE_HOME="$x/state" \
+          timeout --verbose -k 30 1080 env -u JUPYNVIM_CHROME XDG_CONFIG_HOME="$x/config" XDG_DATA_HOME="$x/data" XDG_STATE_HOME="$x/state" \
             XDG_CACHE_HOME="$x/cache" "$nv/nvim-linux-x86_64/bin/nvim" --headless --clean -l tests/container/web/fetch_check.lua \
             "$RUNNER_TEMP/fetch.json" | tee "$RUNNER_TEMP/fetch.log"
           chrome=$(sed -n 's/^chrome //p' "$RUNNER_TEMP/fetch.log" | tail -n 1)
           test -x "$chrome"
-          (cd core && env JNV_WEB_ENGINES=chrome JUPYNVIM_CHROME="$chrome" cargo test --release -p jupynvim-web --test engines -- chrome::e29 chrome::e32 chrome::e33 chrome::e34 chrome::e36 chrome::e38 chrome::e39 chrome::e40 chrome::e41)
+          # Two cases at a time, with the runner's memory and disk printed every 10 s while they run: rounds 6 and 7
+          # of this step lost their runner (GitHub's "shutdown signal") while these cases ran nine at once.
+          perl -e 'alarm 900; exec @ARGV' sh -c 'while sleep 10; do printf "resources: %s; %s\n" "$(free -m | awk "/^Mem/ {print \"mem used \" \$3 \" of \" \$2 \" MB\"}")" "$(df -m / | awk "NR==2 {print \"disk free \" \$4 \" MB\"}")"; done' &
+          mon=$!
+          (cd core && timeout --verbose -k 30 600 env JNV_WEB_ENGINES=chrome JUPYNVIM_CHROME="$chrome" cargo test --release -p jupynvim-web --test engines -- --test-threads=2 chrome::e29 chrome::e32 chrome::e33 chrome::e34 chrome::e36 chrome::e38 chrome::e39 chrome::e40 chrome::e41)
+          kill "$mon" 2> /dev/null || true
           # Ubuntu 24.04 as users have it (the engine suite step lifted the
           # user namespace restriction): the fetched build's start with its
           # sandbox ends for the sandbox, the reason the install's outcome
           # and :checkhealth give, and without it the build starts.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
-          env XDG_CONFIG_HOME="$x/config" XDG_DATA_HOME="$x/data" XDG_STATE_HOME="$x/state" XDG_CACHE_HOME="$x/cache" \
+          timeout --verbose -k 30 180 env XDG_CONFIG_HOME="$x/config" XDG_DATA_HOME="$x/data" XDG_STATE_HOME="$x/state" XDG_CACHE_HOME="$x/cache" \
             "$nv/nvim-linux-x86_64/bin/nvim" --headless --clean -l tests/container/web/fetch_check.lua --sandbox "$chrome"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
@@ -179,61 +220,99 @@ jobs:
     name: linux (webkitgtk, wpe, chromium in debian 13)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    container:
-      image: debian:trixie-slim
-      # The least WebKit's sandbox (bubblewrap) needs in a container, and an
-      # init that reaps orphans (a helper's engine processes outlive it for
-      # a moment), as every host has.
-      options: --init --security-opt seccomp=unconfined --security-opt systempaths=unconfined
+    # Debian 13 runs in a container this job starts on the runner, not as
+    # the job's container, because WebKit's sandbox (bubblewrap) needs two
+    # things of the host. Ubuntu 24.04 lets only programs with an AppArmor
+    # profile make user namespaces, and only the host can lift that; and
+    # Docker's own AppArmor profile denies mount, which bubblewrap does in
+    # its namespace ("bwrap: Failed to make / slave: Permission denied"),
+    # so the container runs without an AppArmor profile. Besides, the least
+    # the sandbox needs in a container (seccomp and the system paths
+    # unconfined), and an init that reaps orphans (a helper's engine
+    # processes outlive it for a moment), as every host has. The checkout is
+    # mounted at its own path, and the tests' user has the runner's uid, so
+    # every file stays the runner's. The container ends by itself with the
+    # job's time.
+    env:
+      CT: jnv-debian13
     steps:
+      - uses: actions/checkout@v7
+
+      - name: let WebKit's sandbox start on the host
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # The machine factor of the timed budgets (core/web/tests/timing.rs
+      # through tests/lib/suite/machine_factor.rs), measured on the host,
+      # the container's machine, as the suite measures it, by the Neovim
+      # tests/ci/provision.sh pins: without it a job with no Neovim held
+      # every budget as written on a runner 1.2 to 4.3 times slower than the
+      # Mac they were set on. On a runner a budget missed by at most 3 times
+      # is reported, not failed (the runner rule). The factor and
+      # GITHUB_ACTIONS reach the tests in the container by its environment.
+      - name: the machine factor
+        timeout-minutes: 5
+        shell: bash
+        run: bash tests/ci/measure_factor.sh "$RUNNER_TEMP/mf" >> "$GITHUB_ENV"
+
+      - name: start debian 13
+        run: |
+          docker run -d --name "$CT" --init --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
+            --security-opt apparmor=unconfined -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -e W="$GITHUB_WORKSPACE" \
+            -e JNV_UID="$(id -u)" -e JNV_MACHINE_FACTOR -e JNV_MACHINE_INFO -e GITHUB_ACTIONS debian:trixie-slim sleep 5400
+
       - name: install the engines and a build environment
         run: |
+          docker exec -i "$CT" sh -e <<'EOF'
           apt-get update
           apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libwpewebkit-2.0-1 libwpebackend-fdo-1.0-1 chromium \
             xvfb xauth bubblewrap fonts-dejavu-core libegl-mesa0 libgl1-mesa-dri ca-certificates procps \
-            curl build-essential pkg-config git
-
-      - uses: actions/checkout@v7
+            curl build-essential pkg-config
+          EOF
 
       # The tests run as a normal user: WebKit's sandbox makes its user
       # namespace as one.
       - name: make the test user and its rust
         run: |
-          useradd -m jnv
-          chown -R jnv "$GITHUB_WORKSPACE"
+          docker exec -i "$CT" sh -e <<'EOF'
+          useradd -m -u "$JNV_UID" jnv
           su jnv -s /bin/sh -c 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.95.0'
+          EOF
 
       - name: build the tests
         run: |
-          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && cargo test --release -p jupynvim-web --no-run'
+          docker exec "$CT" su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "$W/core" && cargo test --release -p jupynvim-web --no-run'
 
       - name: the job's own name server
         run: |
+          docker exec -i "$CT" sh -e <<'EOF'
           cp /etc/resolv.conf /tmp/jnv-resolv.conf.keep
           : > /tmp/jnv-dns.log
           chmod 0644 /tmp/jnv-dns.log
           echo "nameserver 127.0.0.1" > /etc/resolv.conf
-          JNV_DNS_SECS=3600 nohup perl "$GITHUB_WORKSPACE/tests/container/web/resolver.pl" /tmp/jnv-dns.log > /tmp/jnv-resolver.out 2>&1 &
+          JNV_DNS_SECS=3600 nohup perl "$W/tests/container/web/resolver.pl" /tmp/jnv-dns.log > /tmp/jnv-resolver.out 2>&1 &
           echo $! > /tmp/jnv-resolver.pid
+          EOF
 
       - name: engine suite
         run: |
-          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,wpe,chrome JUPYNVIM_CHROME=/usr/bin/chromium JNV_DNS_LOG=/tmp/jnv-dns.log cargo test --release -p jupynvim-web'
+          docker exec "$CT" su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "$W/core" && xvfb-run -a env JNV_WEB_ENGINES=fake,webkitgtk,wpe,chrome JUPYNVIM_CHROME=/usr/bin/chromium JNV_DNS_LOG=/tmp/jnv-dns.log cargo test --release -p jupynvim-web'
 
       - name: E45 with the job's name server
         shell: bash
         run: |
-          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && xvfb-run -a env JNV_WEB_ENGINES=webkitgtk,wpe,chrome JUPYNVIM_CHROME=/usr/bin/chromium JNV_DNS_LOG=/tmp/jnv-dns.log cargo test --release -p jupynvim-web --test engines -- --exact webkitgtk::e45_network_false_asks_no_name wpe::e45_network_false_asks_no_name chrome::e45_network_false_asks_no_name --nocapture' | tee /tmp/jnv-e45.log
+          docker exec "$CT" su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "$W/core" && xvfb-run -a env JNV_WEB_ENGINES=webkitgtk,wpe,chrome JUPYNVIM_CHROME=/usr/bin/chromium JNV_DNS_LOG=/tmp/jnv-dns.log cargo test --release -p jupynvim-web --test engines -- --exact webkitgtk::e45_network_false_asks_no_name wpe::e45_network_false_asks_no_name chrome::e45_network_false_asks_no_name --nocapture' | tee "$RUNNER_TEMP/e45.log"
           for e in webkitgtk wpe chrome; do
-            grep -qE "^E45 $e DNS observed \(resolver\): view 0, render 0, control [1-9][0-9]*$" /tmp/jnv-e45.log \
+            grep -qE "^E45 $e DNS observed \(resolver\): view 0, render 0, control [1-9][0-9]*$" "$RUNNER_TEMP/e45.log" \
               || { echo "$e: no E45 line with the resolver seeing the control's names and nothing else"; exit 1; }
           done
 
       - name: the system's name server again
         if: always()
         run: |
+          docker exec -i "$CT" sh <<'EOF' || true
           if [ -f /tmp/jnv-resolver.pid ]; then kill "$(cat /tmp/jnv-resolver.pid)" 2> /dev/null || true; fi
           if [ -f /tmp/jnv-resolv.conf.keep ]; then cp /tmp/jnv-resolv.conf.keep /etc/resolv.conf; fi
+          EOF
 
       # No display at all, WPE installed: auto picks WPE; on a Wayland
       # session without XWayland, and with an X display forwarded by ssh
@@ -241,7 +320,11 @@ jobs:
       # helper's own (the three headless:: tests).
       - name: headless pass (wpe)
         run: |
-          su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "'"$GITHUB_WORKSPACE"'/core" && env -u DISPLAY -u WAYLAND_DISPLAY JNV_WEB_HEADLESS_EXPECT=wpe JUPYNVIM_CHROME=/usr/bin/chromium cargo test --release -p jupynvim-web --test engines -- --ignored headless::'
+          docker exec "$CT" su jnv -s /bin/sh -c '. "$HOME/.cargo/env" && cd "$W/core" && env -u DISPLAY -u WAYLAND_DISPLAY JNV_WEB_HEADLESS_EXPECT=wpe JUPYNVIM_CHROME=/usr/bin/chromium cargo test --release -p jupynvim-web --test engines -- --ignored headless::'
+
+      - name: stop debian 13
+        if: always()
+        run: docker rm -f "$CT" || true
 
   macos:
     name: macos (wkwebview, chrome)
@@ -254,6 +337,17 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
+
+      # The machine factor of the timed budgets (core/web/tests/timing.rs
+      # through tests/lib/suite/machine_factor.rs), measured as the suite
+      # measures it, by the Neovim tests/ci/provision.sh pins: without it a
+      # job with no Neovim held every budget as written on a runner 1.2 to
+      # 4.3 times slower than the Mac they were set on. On a runner a budget
+      # missed by at most 3 times is reported, not failed (the runner rule).
+      - name: the machine factor
+        timeout-minutes: 5
+        shell: bash
+        run: bash tests/ci/measure_factor.sh "$RUNNER_TEMP/mf" >> "$GITHUB_ENV"
 
       - name: engine suite
         working-directory: core

@@ -359,8 +359,11 @@ held_shows() { cap | sed -n "$(( HROW - 2 )),${HROW}p" | grep -qF -- "$1"; }
 screen_has() { tmux capture-pane -pJ -t "=$S:" | grep -qF -- "$1"; }
 no_prompt() { ! cap | grep -qF "Press ENTER"; }
 # with the rows joined: a long report wraps where Neovim puts it, and tmux
-# does not know those rows as wrapped
-flat_has() { cap | tr -d '\n' | grep -qF -- "$1"; }
+# does not know those rows as wrapped. Each row whole (-N): without it tmux
+# drops the blanks a row ends in, so a report whose wrap comes right after a
+# space joins without it (at 80 columns the x86_64 musl core's refusal ends
+# its first row with the space of "its signature")
+flat_has() { tmux capture-pane -pN -t "=$S:" | tr -d '\n' | grep -qF -- "$1"; }
 same_file() { [ -f "$1" ] && [ -f "$2" ] && cmp -s "$1" "$2"; }
 # the files of DIR other than NAMES (an upload left behind, a marker)
 others_in() {
@@ -616,7 +619,9 @@ case \$last in
 esac
 [ ! -e '$WORK/curl-fast' ] || exec '$REALCURL' "\$@"
 : > '$WORK/curl-busy'
-sleep "\${JNV_SLOW_S:-$(( LIM / 10 ))}"
+# in steps of 0.2 s: the plugin ends a download by killing this script, and a
+# single long sleep under it would run on as an orphan (the run's leftover check)
+n=0; while [ \$n -lt \$(( \${JNV_SLOW_S:-$(( LIM / 10 ))} * 5 )) ]; do sleep 0.2; n=\$((n + 1)); done
 '$REALCURL' "\$@"; rc=\$?
 rm -f '$WORK/curl-busy'
 exit \$rc
@@ -745,12 +750,21 @@ tree_runs() {
 }
 # backend_runs LABEL NAME: the backend nvim spawned runs case NAME's remote
 # binary: a process under the one the mapping wrote (PID), whose command is
-# that binary. Its pids are kept for backend_gone.
+# that binary. Its pids are kept for backend_gone. A backend just spawned
+# (g24 looks as soon as the client has its pid) starts the binary a moment
+# later, from the remote's shell under ssh, which a busy host makes long
+# enough for one look to come first: the tree is looked at until the binary
+# shows, PID ends or LIM seconds pass.
 backend_runs() {
   PID="$(cat "$WORK/corepid" 2>/dev/null)"
   RBIN="$WORK/home-$2/.local/bin/jupynvim-core"
   BPIDS=""
-  [ -z "$PID" ] || BPIDS="$(tree_runs "$PID" "$RBIN" | tr '\n' ' ')"
+  local t_end=$(( SECONDS + LIM ))
+  while [ -n "$PID" ]; do
+    BPIDS="$(tree_runs "$PID" "$RBIN" | tr '\n' ' ')"
+    if [ -n "$BPIDS" ] || [ "$SECONDS" -ge "$t_end" ] || ! ps -p "$PID" >/dev/null 2>&1; then break; fi
+    sleep 0.05
+  done
   holds "$1 the backend runs the remote's binary (pid ${PID:-none}, the binary ${BPIDS:-none})" \
     '[ -n "$PID" ] && [ -n "$BPIDS" ]'
 }
@@ -1937,12 +1951,17 @@ quit_case G15
 # too.
 echo "-- G16 one Ctrl-C while the probe stalls, then one while the upload stalls, 80x24"
 mkdir -p "$WORK/stallbin"
+# The stall ends with the shell that ran it (30 s at most), as a remote's cat
+# ends when its ssh session hangs up: a plain sleep outlived the editor's
+# Ctrl-C here, where no session hangs up, and the run's leftover check
+# found it.
 cat > "$WORK/stallbin/cat" <<SH
 #!/bin/sh
-if [ \$# -ne 0 ] && [ -e '$WORK/probe-stall' ]; then : > '$WORK/probe-stalled'; exec /bin/sleep 30; fi
+stall() { p=\$PPID; n=0; while [ \$n -lt 150 ] && kill -0 \$p 2>/dev/null; do /bin/sleep 0.2; n=\$((n + 1)); done; exit 0; }
+if [ \$# -ne 0 ] && [ -e '$WORK/probe-stall' ]; then : > '$WORK/probe-stalled'; stall; fi
 [ \$# -eq 0 ] || exec /bin/cat "\$@"
 : > '$WORK/upload-stalled'
-exec /bin/sleep 30
+stall
 SH
 chmod 755 "$WORK/stallbin/cat"
 seed_home g16 "$BIN"

@@ -39,7 +39,7 @@
 --    limit), several terminal UIs, a main loop blocked past the limit, a
 --    terminal that answers the DSR before the OSC 11 answer, the write
 --    being flushed
--- O  the README's list of ports
+-- O  the list of ports in docs/colors.md
 --
 -- From C on the terminal is simulated: P._send records what would be written,
 -- P._has_tty_ui is a flag, and the terminal's answers are TermResponse events.
@@ -2162,14 +2162,15 @@ do
   answer(DSR)
   wait_for(function() return handlers() == 1 end)
   chk("P ...the second DSR ends the window", handlers() == 1 and #seen == 0, handlers() .. " " .. #seen)
-  -- the second terminal stays silent: the window ends a moment after the first's answer
+  -- the second terminal stays silent: its OSC 11 answer is owed, so the window waits for it until the question's
+  -- limit, and no longer
   world()
   P._grace_ms = 60
   reach = 2
   ask()
   answer(OSC); answer(DSR)
-  wait_for(function() return handlers() == 1 end, 1000)
-  chk("P a second terminal that stays silent cannot hold the window open (the grace ends it)", handlers() == 1
+  wait_for(function() return handlers() == 1 end, 2000)
+  chk("P a second terminal that stays silent cannot hold the window open (the question's limit ends it)", handlers() == 1
       and #seen == 0, handlers() .. " " .. #seen)
   reach = true
 
@@ -2244,17 +2245,34 @@ do
       got8 ~= nil and got8.canvas_source == "fallback" and away_at_fallback, vim.inspect(got8 and got8.canvas_source))
   wait_for(function() return handlers() == 1 end, 3000)
   t_back8 = vim.uv.hrtime()
-  chk(("P8 ...and the window ends the moment (500 ms) after the DSR, not at once (%.0f ms)"):format((t_back8 - t_dsr8) / 1e6),
-      (t_back8 - t_dsr8) / 1e6 >= 450 and #seen == 0, #seen)
-  -- an answer after the moment is not ours: it reaches Neovim's handler (a terminal slower than that is the residual)
+  -- (the answer still owed is waited for until the question's limit, 1 s from the write here, not the moment)
+  chk(("P8 ...and the window ends at the question's limit, not at once and not the moment (500 ms) after the DSR (%.0f ms)")
+      :format((t_back8 - t_dsr8) / 1e6), (t_back8 - t_dsr8) / 1e6 >= 800 and #seen == 0, #seen)
+  -- later than the moment but inside the question's limit: still ours. A busy host stretches a chain's hold of the
+  -- answer past any fixed moment (a hold of 60 ms came more than 100 ms after the DSR), and the answer that is
+  -- then given to Neovim's handler undoes the user's 'background'
   world()
   P._grace_ms = 40
   ask()
   answer(DSR)
+  vim.wait(300)
+  chk("P8 an OSC 11 answer owed 300 ms after the DSR (the moment is 40 ms, the limit 1 s): the window still waits for it",
+      handlers() == 0, handlers())
+  answer(OSC2)
+  wait_for(function() return handlers() == 1 end, 1000)
+  chk("P8 ...it is the palette's: Neovim's handler sees nothing of it, and it ends the window", #seen == 0
+      and handlers() == 1, handlers() .. " " .. #seen)
+  -- an answer after the question's limit is not ours: it reaches Neovim's handler (a terminal slower than its limit
+  -- is the residual)
+  world()
+  P._grace_ms, P._osc_timeout_ms = 40, 120
+  ask()
+  answer(DSR)
   wait_for(function() return handlers() == 1 end, 1000)
   answer(OSC2)
-  chk("P8 an OSC 11 answer after that moment reaches Neovim's handler itself, once (the known residual)", #seen == 1,
+  chk("P8 an OSC 11 answer after the question's limit reaches Neovim's handler itself, once (the known residual)", #seen == 1,
       vim.inspect(seen))
+  P._osc_timeout_ms = 1000
   -- two terminals, one silent: its DSR comes first, the other's OSC 11 answer and DSR follow
   world()
   P._grace_ms = 600
@@ -2264,7 +2282,7 @@ do
   vim.wait(60)
   chk("P8 two terminals, the first one silent: neither answer reaches Neovim's handler", #seen == 0, vim.inspect(seen))
   wait_for(function() return handlers() == 1 end, 3000)
-  chk("P8 ...and the window ends after the moment", handlers() == 1 and #seen == 0, handlers() .. " " .. #seen)
+  chk("P8 ...and the window ends after the question's limit", handlers() == 1 and #seen == 0, handlers() .. " " .. #seen)
   reach = true
 
   -- P9: a question asked while Neovim starts (at VimEnter, or by a setup() after it: a VimEnter autocmd, a
@@ -2503,14 +2521,18 @@ do
     wait_for(function() return handlers() == 1 end, 1000)
     chk("P10 ...and its own DSR answer ends the window", handlers() == 1 and #seen == 0, handlers() .. " " .. #seen)
 
-    -- P10b: without the fence the same sequence ends the window at the frame's DSR and Neovim's handler gets
-    -- the question's own answer (the bug the window is for)
+    -- P10b: without the fence the same sequence takes the frame's DSR for the question's, the window waits for
+    -- the answer still owed only until the question's limit counted from the write (120 ms here: a terminal that
+    -- reads the frames before the question for longer than the limit, as over a slow link), and Neovim's handler
+    -- gets the question's own answer (the bug the fence is for)
     P._fence = fence_orig
     world()
+    P._osc_timeout_ms = 120
     ask()
     answer(DSR)
     vim.wait(200)
     answer(OSC)
+    P._osc_timeout_ms = 1000
     chk("P10 (control) with no fence a frame's DSR answer closes the question, and its own OSC 11 answer reaches Neovim's handler",
         handlers() == 1 and #seen == 1, handlers() .. " " .. #seen)
     P._fence = function() return function() return passed_flag end, owed_n end
@@ -2567,16 +2589,16 @@ do
   pcall(vim.api.nvim_del_augroup_by_name, "nvim.tty")
 end
 
--- ── O. the README's list of ports ────────────────────────────────────────
-section("O. the README names exactly the colorscheme names that have a port")
+-- ── O. the list of ports in docs/colors.md ────────────────────────────────────────
+section("O. docs/colors.md names exactly the colorscheme names that have a port")
 do
   tty_on = true
   local root = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h:h")
-  local lines = vim.fn.readfile(root .. "/README.md")
+  local lines = vim.fn.readfile(root .. "/docs/colors.md")
   local text = table.concat(lines, "\n")
   local s = text:find("3. The colors of the colorscheme's VS Code port", 1, true)
   local e = s and text:find("4. VS Code's own defaults", s, true)
-  chk("O the README has the numbered step for the VS Code port", s ~= nil and e ~= nil)
+  chk("O docs/colors.md has the numbered step for the VS Code port", s ~= nil and e ~= nil)
   local item = (s and e) and text:sub(s, e - 1):gsub("%s+", " ") or ""
   local function names_of(s2)
     local out = {}
@@ -2589,7 +2611,7 @@ do
   local any_s = item:match("whatever `background` says: (.-)%. With a dark")
   local dark_s = item:match("With a dark `background`, (.-) have one%.")
   local kind_s = item:match("In the light or dark kind that `background` says, (.-) have one%.")
-  chk("O the README lists the three groups of names", any_s ~= nil and dark_s ~= nil and kind_s ~= nil,
+  chk("O docs/colors.md lists the three groups of names", any_s ~= nil and dark_s ~= nil and kind_s ~= nil,
       tostring(any_s) .. " | " .. tostring(dark_s) .. " | " .. tostring(kind_s))
   local function port_of(name, kind)
     local tokens, info = P._derive_input(P._input_from({ colors_name = name, background = kind, terminal = "#222436",
@@ -2611,10 +2633,10 @@ do
     local pd, pl = port_of(n, "dark"), port_of(n, "light")
     if not (pd and pl and pd ~= pl) then wrong[#wrong + 1] = n .. " (by kind)" end
   end
-  chk("O every name the README lists has a port as it says (any background, dark only, or one per kind)", #wrong == 0,
+  chk("O every name docs/colors.md lists has a port as it says (any background, dark only, or one per kind)", #wrong == 0,
       table.concat(wrong, ", "))
   -- the names of the library's table (core/native/src/palette/ports.rs): a name
-  -- with a port that the README does not list is a README that lies by omission
+  -- with a port that docs/colors.md does not list is a page that lies by omission
   local table_names = {
     "tokyonight-storm", "tokyonight-night", "catppuccin-mocha", "catppuccin-latte", "gruvbox", "dracula", "onedark",
     "onedark_vivid", "onedark_dark", "nord", "kanagawa", "kanagawa-wave", "rose-pine", "rose-pine-main", "rose-pine-dawn",
@@ -2624,14 +2646,14 @@ do
   for _, n in ipairs(table_names) do
     if (port_of(n, "dark") or port_of(n, "light")) and not listed[n] then omitted[#omitted + 1] = n end
   end
-  chk("O no name that has a port is missing from the README", #omitted == 0, table.concat(omitted, ", "))
+  chk("O no name that has a port is missing from docs/colors.md", #omitted == 0, table.concat(omitted, ", "))
   local variants = { "tokyonight-moon", "tokyonight-day", "catppuccin-frappe", "catppuccin-macchiato", "kanagawa-dragon",
     "kanagawa-lotus", "catppuccin" }
   local with_port = {}
   for _, n in ipairs(variants) do
     if port_of(n, "dark") or port_of(n, "light") then with_port[#with_port + 1] = n end
   end
-  chk("O the variants the README says have none (and catppuccin) have none", #with_port == 0, table.concat(with_port, ", "))
+  chk("O the variants docs/colors.md says have none (and catppuccin) have none", #with_port == 0, table.concat(with_port, ", "))
 end
 
 P._send, P._has_tty_ui, P._started = orig_send, orig_has_tty, orig_started

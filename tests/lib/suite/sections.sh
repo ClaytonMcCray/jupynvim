@@ -34,7 +34,25 @@
 #                              this run. DONEFN NAME RC is called after each
 #                              section's output, in order. A section that
 #                              cannot decide its timing while others run is
-#                              run again alone (below)
+#                              run again alone (below), and so, with
+#                              JNV_SUITE_RERUN=1, is a section that failed
+#                              (below)
+#   jnv_sec_rerun_lines        after jnv_sec_run, for each section a run of
+#                              which failed beside other sections and was run
+#                              again alone (JNV_SUITE_RERUN=1): "FLAKY: NAME
+#                              failed beside other sections and passed
+#                              alone" when every such run passed alone, else
+#                              "FAIL: NAME failed beside other sections and
+#                              again alone", indented for the summary (one
+#                              at a time: "... failed and passed when run
+#                              again" or "... failed and again when run
+#                              again");
+#                              nothing otherwise. Before them the lines a
+#                              step that runs its own failed parts again
+#                              alone wrote to $JNV_STEP_RERUNS (the web
+#                              engine's cases, the cargo test's tests: FLAKY
+#                              or FAIL, one per part; tests/run_all.sh names
+#                              the file)
 #   jnv_sec_hygiene            for each section run whose leftover check
 #                              found something or never ran, its name and
 #                              what the check printed; 1 when one failed (a
@@ -45,6 +63,48 @@
 #                              (processes and connection files);
 #                              exits with CMD's status
 #
+# A suite in parts (JNV_SUITE_PART=K/N, one CI job per part): every step and
+# section of the whole suite is in exactly one of the N parts, or in every
+# part, and a run of part K runs its own and every part's, nothing else.
+#
+#   jnv_sec_step NAME COST     a step the suite's own shell runs, outside the
+#                              table (tests/run_all.sh's audits, its cargo
+#                              test, build and web engine steps, its leftover
+#                              check), in print order with the table's lines:
+#                              COST is its whole seconds as the split weighs
+#                              them (base 10), or `every` for a step that
+#                              every part runs; a bad COST or no NAME exits 2
+#   jnv_sec_part               JNV_SUITE_PART checked (unset or empty: the
+#                              whole suite, nothing changes; else K/N with
+#                              1 <= K <= N <= 99, at most two digits each,
+#                              or exit 2 before anything runs), the split
+#                              into N parts made and the table cut to the
+#                              sections of part K, in print order. Sets
+#                              JNV_SEC_PART (K/N, or "") and JNV_SEC_PART_WHY
+#                              (what the header says of it)
+#   jnv_sec_on NAME            0 when the step NAME runs in this run: always
+#                              in the whole suite, else when it is in part K
+#                              or in every part; a NAME no jnv_sec_step gave
+#                              runs in every part (and the log check finds it
+#                              in no plan)
+#   jnv_sec_any NAME...        0 when one of the steps runs in this run
+#   jnv_sec_parts N            the split into N parts, one line per step and
+#                              section in print order: its part (1 to N, or
+#                              every), name and cost (- for every), tab
+#                              separated; exit 2 when N is not 1 to 99
+#   jnv_sec_plan_lines         in a run in parts, the lines the summary ends
+#                              with: "PART K/N ..." and, for every step and
+#                              section of the whole suite, "in part J/N: NAME"
+#                              or "in every part: NAME"; nothing otherwise
+#
+# The split (_jnv_sec_plan): the steps and sections that are not in every
+# part go, the costliest first (equal costs in print order), each to the
+# part whose cost so far is the smallest (the first of equal ones). It reads
+# only the costs and the order of the lines, so it is the same on every run
+# and every machine, and the parts' costs differ by at most the cost of one
+# step or section. A section is never split across parts: its blocks
+# (SHARDS) run in its part.
+#
 # A section whose check is a timing that other sections running at once can
 # spoil (the stream-measure screen's frame gaps) cannot always decide. Each
 # first run, with more than one section at a time, gets JNV_SECTION_QUIET=FILE
@@ -53,15 +113,42 @@
 # when every other run has ended, without the variable, and the status of that
 # second run is the section's. Its block prints the first output, "run_all:
 # NAME is run again alone: <the line>", the second output, and the blocks
-# after it wait for it. A first run that fails is never run again (a decided
-# FAIL stays one), and neither is one that wrote nothing; the second run
-# decides, against the same bounds. JNV_JOBS=1, `--section` by hand and the
+# after it wait for it. A first run that fails is not run again for this (a
+# decided FAIL stays one), and neither is one that wrote nothing; the second
+# run decides, against the same bounds. JNV_JOBS=1, `--section` by hand and the
 # second run never get the variable (the runner gives it with env, and drops
 # an inherited one from every other run; jnv_sec_child drops one that came
 # without the runner's JNV_SECTION_REC); both runs get the leftover check, the
 # first run's as "NAME (first run)". At no cost when no run asks: one file test
 # per finished first run. States of a run: 0 waiting, 1 running, 2 done, 3 done
 # and asks to run again alone (_JJ_TRY[j] is 1 once it has).
+#
+# On a CI runner a section can fail because of what ran beside it alone (a
+# slow machine shared with another section's kernels and screens), and such a
+# red run says nothing of the code. With JNV_SUITE_RERUN=1 in the suite's
+# environment (tests/ci/run_suite.sh gives it on a GitHub runner, where
+# GITHUB_ACTIONS=true; nothing else does) and more than one section at a time,
+# every first run that fails (any status but 0) is run once more in the same
+# way, alone, when every other run has ended, one at a time in print order
+# with those that asked; its block prints the first output, "run_all: NAME is
+# run again alone: it failed beside other sections (rc=N)", the second output,
+# and the section's status is the second run's (a split section's: the first
+# failed block's in block order, each block's last run). jnv_sec_rerun_lines
+# then names each such section as FLAKY (every run that failed beside the
+# others passed alone) or FAIL (one failed again alone). The leftover checks
+# are not run again: a first run's check that failed fails the run hygiene as
+# "NAME (first run)", and the hygiene, a step of the suite's own shell, is
+# never run again. With JNV_JOBS=1 (the macOS runner, one section at a time)
+# a section that fails runs once more right away, "run_all: NAME is run again:
+# it failed (rc=N)" between its two outputs, and the second run's status is
+# its own; the summary names it "FLAKY: NAME failed and passed when run again"
+# or "FAIL: NAME failed and again when run again". A run alone that a first
+# run which passed asked for (it could not decide its timing beside the others)
+# has not failed before: on a runner it gets JNV_SECTION_AGAIN, and when it
+# fails it runs once more right away, in itself (jnv_sec_child), "run_all: NAME
+# is run again: it failed alone (rc=N)" between its outputs; the summary names
+# it with the same FLAKY or FAIL line. Without the variable a failed run is
+# never run again. No section's run gets JNV_SUITE_RERUN.
 #
 # A run counts as ended for this script only on proof, so that a status bash
 # lost, or a pid that something else holds, never decides. The shell that makes
@@ -97,7 +184,10 @@
 # tree (by pid), sends all of it TERM and lets it go on (CONT), waits 3 s
 # (a wall-clock deadline, 3 to 4 s) for all of it to end, sends KILL to what
 # is left of that tree except the runs' shells, and waits 30 s more (the same
-# deadline) for those shells, which clean up their runs. A run whose shell has
+# deadline; 30 s held at the run's machine factor, JNV_MACHINE_FACTOR of
+# tests/lib/suite/machine_factor.sh, as a slow machine stretches the exit of
+# every run: 40 s on a 3 vCPU CI VM at x4.1) for those shells, which clean up
+# their runs. A run whose shell has
 # begun its own exit (it wrote its exit mark first, JNV_EXIT_MARK in
 # tests/lib/suite/test_env.sh) is not stopped: its hooks and cleanup run to their
 # end, and it is waited for with the other shells (also a run whose pid this
@@ -131,7 +221,7 @@
 # started processes since the snapshot, often in sessions of their own;
 # killed alone it would leave them, out of reach of the late sweep (their
 # parent is gone) and of the cleanup of the run (they name nothing of the
-# run). Once the runs have ended, or after 33 s when one has not, one last
+# run). Once the runs have ended, or after that wait when one has not, one last
 # listing (_jnv_sec_tail) finds what a process that ended on its TERM left
 # behind: its TERM handler can have started a process in its group, which has
 # no parent in the run once the process is gone. The stop records each
@@ -181,13 +271,17 @@
 source "$(dirname "${BASH_SOURCE[0]}")/proctree.sh"
 
 _JS_N=0          # sections
+_JE_N=0          # steps and sections, in print order (what the split of a suite in parts reads)
 _JJ_N=0          # runs (a split section has one per block)
 _JS_PRINTED=()   # by section: 1 once its output is being printed
 _JS_DIR=""       # where the runs' output and leftover records go
 _JS_LEFT=""      # what the stop's last wait found still running
+_JS_MF=30        # what _jnv_sec_mf_secs gave last (the stop's wait for the runs' shells, in s)
 _JS_SIG=""       # set by a signal that reaches the stop while it waits
 _JS_GRP=""       # "pid pgid" lines: what the stop froze or killed
 _JS_SNAP=""      # "pid start" lines: what the stop froze (its snapshot)
+_JS_RERUN=""     # 1 when a failed first run is run again alone (JNV_SUITE_RERUN=1, more than one at a time)
+_JS_RERUNS=()    # the lines of jnv_sec_rerun_lines, in print order
 
 jnv_sec_group() { eval "_JS_HEAD_$1=\"\$2\""; }
 
@@ -208,6 +302,151 @@ jnv_sec_add() {
   for w in "$@"; do q="$q $(printf '%q' "$w")"; done
   _JS_CMD[$i]="${q# }"
   _JS_N=$((i + 1))
+  _JE_NAME[$_JE_N]="${_JS_NAME[$i]}"
+  _JE_COST[$_JE_N]="${_JS_COST[$i]}"
+  _JE_SEC[$_JE_N]="$i"
+  _JE_N=$((_JE_N + 1))
+}
+
+jnv_sec_step() {
+  local e="$_JE_N"
+  [ -n "${1:-}" ] || { echo "jnv_sec_step: no name" >&2; exit 2; }
+  case "${2:-}" in
+    every) _JE_COST[$e]=every ;;
+    ''|*[!0-9]*) echo "jnv_sec_step $1: COST must be whole seconds or every, not '${2:-}'" >&2; exit 2 ;;
+    *) _JE_COST[$e]=$((10#$2)) ;;
+  esac
+  _JE_NAME[$e]="$1"
+  _JE_SEC[$e]=""
+  _JE_N=$((e + 1))
+}
+
+# _jnv_sec_plan N: the split into N parts (1 to 99): _JE_PART[e] is the part
+# of step or section e (0 for every part) and _JP_COST[k] the cost of part k
+_jnv_sec_plan() {
+  local n="$1" e k best c
+  k=1
+  while [ "$k" -le "$n" ]; do _JP_COST[$k]=0; k=$((k + 1)); done
+  e=0
+  while [ "$e" -lt "$_JE_N" ]; do
+    [ "${_JE_COST[$e]}" != every ] || _JE_PART[$e]=0
+    e=$((e + 1))
+  done
+  while read -r c e; do
+    [ -n "${e:-}" ] || continue
+    best=1
+    k=2
+    while [ "$k" -le "$n" ]; do
+      if [ "${_JP_COST[$k]}" -lt "${_JP_COST[$best]}" ]; then best="$k"; fi
+      k=$((k + 1))
+    done
+    _JE_PART[$e]="$best"
+    _JP_COST[$best]=$(( ${_JP_COST[$best]} + c ))
+  done <<EOF
+$(e=0; while [ "$e" -lt "$_JE_N" ]; do
+    [ "${_JE_COST[$e]}" = every ] || printf '%s %s\n' "${_JE_COST[$e]}" "$e"
+    e=$((e + 1))
+  done | LC_ALL=C sort -k1,1nr -k2,2n)
+EOF
+}
+
+# _jnv_sec_count N: _JP_N, a whole number from 1 to 99 (at most two digits),
+# or 0 when N is not one
+_jnv_sec_count() {
+  case "${1:-}" in
+    [0-9]|[0-9][0-9]) _JP_N=$((10#$1)) ;;
+    *) _JP_N=0 ;;
+  esac
+}
+
+jnv_sec_part() {
+  local v="${JNV_SUITE_PART:-}" k n e i j here=0 all=0
+  JNV_SEC_PART=""
+  JNV_SEC_PART_WHY=""
+  _JP_K=0
+  [ -n "$v" ] || return 0
+  case "$v" in
+    */*) _jnv_sec_count "${v%%/*}"; k="$_JP_N"; _jnv_sec_count "${v#*/}"; n="$_JP_N" ;;
+    *) k=0; n=0 ;;
+  esac
+  if [ "$k" -lt 1 ] || [ "$k" -gt "$n" ]; then
+    echo "run_all: JNV_SUITE_PART must be K/N, whole numbers with 1 <= K <= N <= 99, not '$v'" >&2
+    exit 2
+  fi
+  _jnv_sec_plan "$n"
+  _JP_K="$k"
+  JNV_SEC_PART="$k/$n"
+  # the table: the sections of part K, in print order (a line only ever moves down to a place before it)
+  e=0
+  j=0
+  while [ "$e" -lt "$_JE_N" ]; do
+    if [ "${_JE_PART[$e]}" = 0 ] || [ "${_JE_PART[$e]}" = "$k" ]; then here=$((here + 1)); fi
+    if [ "${_JE_COST[$e]}" != every ]; then all=$((all + ${_JE_COST[$e]})); fi
+    i="${_JE_SEC[$e]}"
+    if [ -n "$i" ] && [ "${_JE_PART[$e]}" = "$k" ]; then
+      _JS_GROUP[$j]="${_JS_GROUP[$i]}"
+      _JS_NAME[$j]="${_JS_NAME[$i]}"
+      _JS_COST[$j]="${_JS_COST[$i]}"
+      _JS_SHARDS[$j]="${_JS_SHARDS[$i]}"
+      _JS_CMD[$j]="${_JS_CMD[$i]}"
+      j=$((j + 1))
+    fi
+    e=$((e + 1))
+  done
+  _JS_N="$j"
+  JNV_SEC_PART_WHY="$here of the suite's $_JE_N steps and sections, cost $(( ${_JP_COST[$k]} )) of $all"
+}
+
+jnv_sec_on() {
+  local e=0
+  [ -n "${JNV_SEC_PART:-}" ] || return 0
+  while [ "$e" -lt "$_JE_N" ]; do
+    if [ -z "${_JE_SEC[$e]}" ] && [ "${_JE_NAME[$e]}" = "$1" ]; then
+      [ "${_JE_PART[$e]}" = 0 ] || [ "${_JE_PART[$e]}" = "$_JP_K" ]
+      return
+    fi
+    e=$((e + 1))
+  done
+  return 0
+}
+
+jnv_sec_any() {
+  local s
+  for s in "$@"; do
+    if jnv_sec_on "$s"; then return 0; fi
+  done
+  return 1
+}
+
+jnv_sec_parts() {
+  local e=0 p c
+  _jnv_sec_count "${1:-}"
+  if [ "$_JP_N" -lt 1 ]; then
+    echo "run_all: --parts N takes a whole number from 1 to 99, not '${1:-}'" >&2
+    exit 2
+  fi
+  _jnv_sec_plan "$_JP_N"
+  while [ "$e" -lt "$_JE_N" ]; do
+    p="${_JE_PART[$e]}"
+    c="${_JE_COST[$e]}"
+    if [ "$p" = 0 ]; then p=every; c=-; fi
+    printf '%s\t%s\t%s\n' "$p" "${_JE_NAME[$e]}" "$c"
+    e=$((e + 1))
+  done
+}
+
+jnv_sec_plan_lines() {
+  local e=0 n="${JNV_SEC_PART#*/}"
+  [ -n "${JNV_SEC_PART:-}" ] || return 0
+  echo "  PART $JNV_SEC_PART of the suite (JNV_SUITE_PART): where each of its $_JE_N steps and sections runs"
+  while [ "$e" -lt "$_JE_N" ]; do
+    if [ "${_JE_PART[$e]}" = 0 ]; then
+      echo "    in every part: ${_JE_NAME[$e]}"
+    else
+      echo "    in part ${_JE_PART[$e]}/$n: ${_JE_NAME[$e]}"
+    fi
+    e=$((e + 1))
+  done
 }
 
 jnv_sec_list() {
@@ -375,6 +614,7 @@ _jnv_sec_expand() {
       _JJ_TRY[$_JJ_N]=0     # 0 the first run, 1 the run again alone
       _JJ_PID[$_JJ_N]=""
       _JJ_RC[$_JJ_N]=""
+      _JJ_RC1[$_JJ_N]=""    # the status of the first run, once it has ended
       _JJ_N=$((_JJ_N + 1))
       s=$((s + 1))
     done
@@ -401,9 +641,15 @@ EOF
 # _jnv_sec_env: the env(1) words that start a run of its own for run $1
 _jnv_sec_env() {
   local j="$1"
-  _JS_ENV=(env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_SHARD -u JNV_SECTION_QUIET -u JNV_STOP_TRACE
-           "TMPDIR=${JNV_RUN_ROOT%/*}" "JNV_SECTION_REC=$_JS_DIR/$j" "JNV_EXIT_MARK=$_JS_DIR/$j.exit"
+  # (a section's run is the same whatever part of the suite it is in: JNV_SUITE_PART is the suite's alone, and so is
+  # JNV_SUITE_RERUN, which would reach the fake suites of the sections spec)
+  _JS_ENV=(env -u JNV_RUN_ENV_READY -u JNV_RUN_ROOT -u JNV_RUN_ID -u JNV_RUN_REPO -u JNV_SHARD -u JNV_SECTION_QUIET -u JNV_SECTION_AGAIN -u JNV_STOP_TRACE
+           -u JNV_SUITE_PART -u JNV_SUITE_RERUN -u JNV_STEP_RERUNS "TMPDIR=${JNV_RUN_ROOT%/*}" "JNV_SECTION_REC=$_JS_DIR/$j" "JNV_EXIT_MARK=$_JS_DIR/$j.exit"
            "JNV_EXIT_STATUS=$_JS_DIR/$j.rc")
+  # (the run alone that a first run which passed asked for, on a runner: it runs again once if it fails, in itself)
+  if [ -n "$_JS_RERUN" ] && [ "${_JJ_TRY[$j]:-0}" = 1 ] && [ "${_JJ_RC1[$j]:-}" = 0 ]; then
+    _JS_ENV[${#_JS_ENV[@]}]="JNV_SECTION_AGAIN=$_JS_DIR/$j.again"
+  fi
   # (the variable only for a first run with others running; the second run and JNV_JOBS=1 decide)
   if [ "$JNV_SEC_JOBS" -gt 1 ] && [ "${_JJ_TRY[$j]:-0}" = 0 ]; then
     _JS_ENV[${#_JS_ENV[@]}]="JNV_SECTION_QUIET=$_JS_DIR/$j.quiet"
@@ -419,7 +665,7 @@ _jnv_sec_env() {
 _jnv_sec_start_bg() {
   local j="$1" i="${_JJ_SEC[$1]}" out="${2:-$_JS_DIR/$1.out}"
   _jnv_sec_env "$j"
-  "${_JS_ENV[@]}" perl -MPOSIX -e 'POSIX::setsid() > 0 or exit 126;
+  ${_JS_ENV[@]+"${_JS_ENV[@]}"} perl -MPOSIX -e 'POSIX::setsid() > 0 or exit 126;
       $SIG{$_} = "DEFAULT" for qw(INT QUIT);
       $SIG{$_} = "IGNORE" for qw(TTOU TTIN);
       exec @ARGV or exit 127' "$BASH" "$_JS_SCRIPT" --section "${_JS_NAME[$i]}" \
@@ -475,8 +721,9 @@ EOF
 }
 
 # _jnv_sec_ended J WHY: run J has ended: its status is the one in J.rc when WHY
-# is status, else bash's for the pid; one that ended 0 after writing why it
-# could not decide asks to be run again alone
+# is status, else bash's for the pid; a first run that ended 0 after writing why
+# it could not decide asks to be run again alone, and so does one that failed
+# when failed runs are run again (_JS_RERUN)
 _jnv_sec_ended() {
   local j="$1"
   if [ "$2" = status ]; then
@@ -486,8 +733,13 @@ _jnv_sec_ended() {
     _JJ_RC[$j]=$?
   fi
   _JJ_STATE[$j]=2
-  if [ "${_JJ_TRY[$j]}" = 0 ] && [ "${_JJ_RC[$j]}" = 0 ] && [ -s "$_JS_DIR/$j.quiet" ]; then
-    _JJ_STATE[$j]=3
+  if [ "${_JJ_TRY[$j]}" = 0 ]; then
+    _JJ_RC1[$j]="${_JJ_RC[$j]}"
+    if [ "${_JJ_RC[$j]}" = 0 ] && [ -s "$_JS_DIR/$j.quiet" ]; then
+      _JJ_STATE[$j]=3
+    elif [ "${_JJ_RC[$j]}" != 0 ] && [ -n "$_JS_RERUN" ]; then
+      _JJ_STATE[$j]=3
+    fi
   fi
 }
 
@@ -521,10 +773,15 @@ _jnv_sec_header() {
 }
 
 jnv_sec_run() {
-  local donefn="$2" j i running=0 next=0 psec=0 why held pids kids pcheck line
+  local donefn="$2" j i running=0 next=0 psec=0 why held pids kids pcheck line fell again
   _JS_SCRIPT="$1"
   _JS_DIR="$JNV_RUN_ROOT/sections"
   mkdir -p "$_JS_DIR" || return 1
+  # (with JNV_SUITE_RERUN=1, a GitHub runner's suite, a failed first run is run again alone: beside others after
+  # every other run, one at a time right after it; the second run decides)
+  _JS_RERUN=""
+  _JS_RERUNS=()
+  [ "${JNV_SUITE_RERUN:-}" != 1 ] || _JS_RERUN=1
   _jnv_sec_expand
   _jnv_sec_order
   if [ "$JNV_SEC_JOBS" -eq 1 ]; then
@@ -533,8 +790,20 @@ jnv_sec_run() {
       i="${_JJ_SEC[$j]}"
       _jnv_sec_header "$i"
       _jnv_sec_env "$j"
-      "${_JS_ENV[@]}" "$BASH" "$_JS_SCRIPT" --section "${_JS_NAME[$i]}"
+      ${_JS_ENV[@]+"${_JS_ENV[@]}"} "$BASH" "$_JS_SCRIPT" --section "${_JS_NAME[$i]}"
       _JJ_RC[$j]=$?
+      if [ "${_JJ_RC[$j]}" != 0 ] && [ -n "$_JS_RERUN" ]; then
+        # one at a time on a runner: a section that failed runs once more right away, and that run decides
+        echo "run_all: ${_JS_NAME[$i]} is run again: it failed (rc=${_JJ_RC[$j]})"
+        _jnv_sec_env "$j"
+        ${_JS_ENV[@]+"${_JS_ENV[@]}"} "$BASH" "$_JS_SCRIPT" --section "${_JS_NAME[$i]}"
+        _JJ_RC[$j]=$?
+        if [ "${_JJ_RC[$j]}" = 0 ]; then
+          _JS_RERUNS[${#_JS_RERUNS[@]}]="FLAKY: ${_JS_NAME[$i]} failed and passed when run again"
+        else
+          _JS_RERUNS[${#_JS_RERUNS[@]}]="FAIL: ${_JS_NAME[$i]} failed and again when run again"
+        fi
+      fi
       _JJ_STATE[$j]=2
       "$donefn" "${_JS_NAME[$i]}" "${_JJ_RC[$j]}"
       j=$((j + 1))
@@ -611,23 +880,51 @@ jnv_sec_run() {
       # does not have the stop print its "test env: " lines a second time)
       _JS_PRINTED[$psec]=1
       j="${_JS_FIRST[$psec]}"
+      # (flaky when every run of the section that failed beside the others passed alone, fail when one failed again;
+      # again: the same for a run alone that the section asked for, failed and ran once more in itself)
+      fell=""
+      again=""
       while [ "$j" -lt "$(( ${_JS_FIRST[$psec]} + ${_JS_RUNS[$psec]} ))" ]; do
         cat "$_JS_DIR/$j.out"
         if [ "${_JJ_TRY[$j]:-0}" = 1 ]; then
-          IFS= read -r why < "$_JS_DIR/$j.quiet" || :
           _jnv_sec_labelv "$j"
           [ -z "$(tail -c 1 "$_JS_DIR/$j.out")" ] || echo
-          echo "run_all: $_JS_LABEL is run again alone: $why"
+          if [ "${_JJ_RC1[$j]:-0}" != 0 ]; then
+            echo "run_all: $_JS_LABEL is run again alone: it failed beside other sections (rc=${_JJ_RC1[$j]})"
+            if [ "${_JJ_RC[$j]}" = 0 ]; then fell="${fell:-flaky}"; else fell=fail; fi
+          else
+            IFS= read -r why < "$_JS_DIR/$j.quiet" || :
+            echo "run_all: $_JS_LABEL is run again alone: $why"
+          fi
           cat "$_JS_DIR/$j.out2"
+          if [ -s "$_JS_DIR/$j.again" ]; then
+            IFS= read -r why < "$_JS_DIR/$j.again" || :
+            if [ "$why" = flaky ]; then again="${again:-flaky}"; else again=fail; fi
+          fi
         fi
         j=$((j + 1))
       done
       "$donefn" "${_JS_NAME[$psec]}" "$(_jnv_sec_rc "$psec")"
+      case "$fell" in
+        flaky) _JS_RERUNS[${#_JS_RERUNS[@]}]="FLAKY: ${_JS_NAME[$psec]} failed beside other sections and passed alone" ;;
+        fail) _JS_RERUNS[${#_JS_RERUNS[@]}]="FAIL: ${_JS_NAME[$psec]} failed beside other sections and again alone" ;;
+      esac
+      case "$again" in
+        flaky) _JS_RERUNS[${#_JS_RERUNS[@]}]="FLAKY: ${_JS_NAME[$psec]} failed and passed when run again" ;;
+        fail) _JS_RERUNS[${#_JS_RERUNS[@]}]="FAIL: ${_JS_NAME[$psec]} failed and again when run again" ;;
+      esac
       psec=$((psec + 1))
     done
     [ "$psec" -lt "$_JS_N" ] && sleep 0.2
   done
   return 0
+}
+
+# jnv_sec_rerun_lines: the FLAKY and FAIL lines of the sections whose failed runs ran again alone, for the summary
+jnv_sec_rerun_lines() {
+  local s
+  [ -z "${JNV_STEP_RERUNS:-}" ] || [ ! -s "$JNV_STEP_RERUNS" ] || sed 's/^/    /' "$JNV_STEP_RERUNS"
+  for s in ${_JS_RERUNS[@]+"${_JS_RERUNS[@]}"}; do echo "    $s"; done
 }
 
 # _jnv_sec_label J: the name of run J, with its block when split
@@ -655,11 +952,12 @@ jnv_sec_hygiene() {
   local j=0 bad=0 hrc
   while [ "$j" -lt "$_JJ_N" ]; do
     if [ "${_JJ_STATE[$j]}" = 2 ]; then
-      # a section run again alone: the first run's leftover check first (it ended 0, so its own status is no failure)
+      # a section run again alone: the first run's leftover check first (its own status is the second run's to decide:
+      # it ended 0 and asked, or failed beside other sections; its leftover check is never run again)
       if [ "${_JJ_TRY[$j]:-0}" = 1 ]; then
         hrc="$(cat "$_JS_DIR/$j.try1.hrc" 2>/dev/null)"
         if [ -z "$hrc" ]; then
-          echo "$(_jnv_sec_label "$j") (first run): its run ended before its leftover check (rc=0)"
+          echo "$(_jnv_sec_label "$j") (first run): its run ended before its leftover check (rc=${_JJ_RC1[$j]:-0})"
           bad=1
         elif [ "$hrc" != 0 ] || [ -s "$_JS_DIR/$j.try1.hyg" ]; then
           echo "$(_jnv_sec_label "$j") (first run):"
@@ -699,8 +997,10 @@ _jnv_sec_check() {
 }
 
 jnv_sec_child() {
-  local name="${1:-}" rec="${JNV_SECTION_REC:-}" i=0 rc
-  unset JNV_SECTION_REC
+  local name="${1:-}" rec="${JNV_SECTION_REC:-}" again="${JNV_SECTION_AGAIN:-}" i=0 rc
+  unset JNV_SECTION_REC JNV_SECTION_AGAIN
+  # (only with the runner's JNV_SECTION_REC, as JNV_SECTION_QUIET)
+  [ -n "$rec" ] || again=""
   # (a JNV_SECTION_QUIET comes only with the runner's JNV_SECTION_REC: by
   # hand, one exported in the caller's shell asks no runner for anything)
   [ -n "$rec" ] || unset JNV_SECTION_QUIET
@@ -711,6 +1011,15 @@ jnv_sec_child() {
   fi
   eval "${_JS_CMD[$i]}"
   rc=$?
+  # JNV_SECTION_AGAIN=FILE (the runner gives it on a GitHub runner to a run alone that the section asked for itself,
+  # its first run having passed and asked): a run that fails is run once more right away, alone as it already is,
+  # in a subshell, and that run decides; FILE gets "flaky" or "fail" for the summary's line
+  if [ "$rc" != 0 ] && [ -n "$again" ]; then
+    echo "run_all: $name is run again: it failed alone (rc=$rc)"
+    ( eval "${_JS_CMD[$i]}" )
+    rc=$?
+    if [ "$rc" = 0 ]; then echo flaky > "$again"; else echo fail > "$again"; fi
+  fi
   if [ -n "$rec" ]; then
     { _jnv_sec_check; echo "$?" > "$rec.hrc.part"; } > "$rec.hyg" 2>&1
     mv -f "$rec.hrc.part" "$rec.hrc"
@@ -957,7 +1266,8 @@ EOF
     fi
   fi
   if [ -z "$_JS_SIG" ]; then _jnv_sec_tr roots; fi
-  if [ -z "$_JS_SIG" ] && _jnv_sec_wait_roots "$roots" 30; then
+  _jnv_sec_mf_secs 30
+  if [ -z "$_JS_SIG" ] && _jnv_sec_wait_roots "$roots" "$_JS_MF"; then
     _jnv_sec_tail "$roots"
     _jnv_sec_tr end
     return 0
@@ -967,7 +1277,7 @@ EOF
   if [ -n "$_JS_SIG" ]; then
     echo "run_all: another signal came, not waiting for the section runs any longer (each removes its run when it ends):$t" >&2
   else
-    echo "run_all: section runs still going after 33 s (each removes its run when it ends):$t" >&2
+    echo "run_all: section runs still going after $((_JS_MF + 3)) s (each removes its run when it ends):$t" >&2
   fi
   _jnv_sec_tail "$roots"
   _jnv_sec_tr end
@@ -977,8 +1287,9 @@ EOF
 # The text of the perl that prints the report (_jnv_sec_report alone, or
 # _jnv_sec_tail in the same process as its last listing): jnv_report(HANDLE)
 # takes its arguments from @ARGV: the number of runs, each one's label, output
-# file and how it ended (stopped or asked), then the output files whose "test
-# env: " lines are passed on. The last ten lines that are not "test env: "
+# file and how it ended (stopped, asked, or failed: a first run that failed
+# beside other sections and waited to run again alone), then the output files
+# whose "test env: " lines are passed on. The last ten lines that are not "test env: "
 # lines, as bytes (a NUL byte is text to this), with the control characters,
 # escape sequences included, dropped: a run's output is text to this, never a
 # command for the user's terminal. Then the "test env: " lines as they are.
@@ -1000,6 +1311,8 @@ sub jnv_report {
     }
     if ($how eq "asked") {
       print $o "run_all: $label had asked to run again alone and was not run again; the last lines of its first run:\n";
+    } elsif ($how eq "failed") {
+      print $o "run_all: $label had failed beside other sections and was not run again alone; the last lines of its first run:\n";
     } else {
       print $o "run_all: $label was stopped; the last lines it printed:\n";
     }
@@ -1023,7 +1336,8 @@ sub jnv_report {
 # not done): its label, the file and how it ended, and the output files whose
 # "test env: " lines are passed on. A first run that had asked to run again
 # alone and waited for it (state 3) had ended, so it is named as one that
-# asked and was not run again (the lines of "test env: " are not repeated,
+# asked (or, when it had failed, as one that failed beside other sections)
+# and was not run again (the lines of "test env: " are not repeated,
 # _jnv_sec_said passes those on at the start of the line).
 _jnv_sec_report_args() {
   local j=0 i
@@ -1043,7 +1357,7 @@ _jnv_sec_report_args() {
           _JS_RA[${#_JS_RA[@]}]=stopped
         elif [ "${_JJ_STATE[$j]:-}" = 3 ]; then
           _JS_RA[${#_JS_RA[@]}]="$_JS_DIR/$j.out"
-          _JS_RA[${#_JS_RA[@]}]=asked
+          if [ "${_JJ_RC1[$j]:-0}" != 0 ]; then _JS_RA[${#_JS_RA[@]}]=failed; else _JS_RA[${#_JS_RA[@]}]=asked; fi
         else
           _JS_RA[${#_JS_RA[@]}]="$_JS_DIR/$j.out"
           _JS_RA[${#_JS_RA[@]}]=stopped
@@ -1109,7 +1423,7 @@ _jnv_sec_said() {
   done
   # (one grep for every run; -a: a run whose output holds a NUL byte is still
   # text to this; -h: no file names, as with one file)
-  if [ "${#files[@]}" -gt 0 ]; then grep -a -h '^test env: ' "${files[@]}" >&2 || :; fi
+  if [ "${#files[@]}" -gt 0 ]; then grep -a -h '^test env: ' ${files[@]+"${files[@]}"} >&2 || :; fi
   return 0
 }
 
@@ -1226,6 +1540,25 @@ EOF
   # is killed reads as "nothing is left running", which skips the KILL)
   _JS_LEFT="$(trap '' INT TERM HUP QUIT; _jnv_sec_running "$1")"
   [ -z "$_JS_LEFT" ]
+}
+
+# _jnv_sec_mf_secs N: N s held at the run's machine factor (JNV_MACHINE_FACTOR,
+# which tests/run_all.sh exports; at least 1, two decimals read, anything that
+# is not a number reads as 1), rounded to whole seconds as jnv_mf_scale rounds
+# them, in _JS_MF. Builtins only: the stop calls it, and it starts no program
+# that the stop does not announce.
+_jnv_sec_mf_secs() {
+  local f="${JNV_MACHINE_FACTOR:-1}" i d h
+  case "$f" in ''|*[!0-9.]*|.*|*.*.*) f=1 ;; esac
+  i="${f%%.*}"
+  d=""
+  case "$f" in *.*) d="${f#*.}" ;; esac
+  d="${d}00"
+  d="${d:0:2}"
+  [ "${#i}" -le 4 ] || i=9999
+  h=$((10#$i * 100 + 10#$d))
+  [ "$h" -ge 100 ] || h=100
+  _JS_MF=$((($1 * h + 50) / 100))
 }
 
 # _jnv_sec_wait_roots "PIDS" N: until none of PIDS runs, or N seconds are up

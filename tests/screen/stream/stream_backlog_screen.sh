@@ -60,7 +60,9 @@
 # up to that request), when more than two frames were on their way before
 # the terminal's first answer, when a request was given up once the terminal
 # had answered, when the gif waited longer than 10 s for a frame after the
-# first answer (phases 2 and 3), when in phase 3 a frame went out before the
+# first answer (phases 2 and 3; 10 s at the relay's set pace, plus the time a
+# slower pace the relay measured in the run, tty_relay.py --pace-log, took for
+# the bytes of a frame), when in phase 3 a frame went out before the
 # answers to Neovim's own start queries came in (frames wait for the answer
 # to a marker request, which comes after them), when in phase 4 the marker
 # answered after it was given up did not turn markers on again (or no marker
@@ -79,6 +81,7 @@ BIN="$ROOT/core/target/release/jupynvim-core"
 [ -x "$BIN" ] || { echo "SKIP stream_backlog: build core first ($BIN)"; exit 0; }
 source "$(dirname "$0")/../../lib/screen/tmux.sh"
 source "$(dirname "$0")/../../lib/vkitty/python.sh"
+source "$(dirname "$0")/../../lib/suite/machine_factor.sh"
 GIFPY="$(jnv_vkitty_python)" || { echo "FAIL stream_backlog: no python3 with Pillow to make the gifs (tests/lib/vkitty/requirements.txt)"; exit 1; }
 NVIM_BIN="${JNV_STREAM_NVIM:-nvim}"
 HOLD="${JNV_STREAM_HOLD:-12}"
@@ -127,10 +130,10 @@ local D = "$WORK/" .. vim.env.JNV_PHASE
 local fp = io.open(D .. "/pid", "w"); fp:write(tostring(vim.fn.getpid())); fp:close()
 function _G.__stats(tag)
   local f = io.open(D .. "/stats", "a")
-  f:write(string.format("%s tty_bytes=%d frames_sent=%d frames_held=%d acks_sent=%d acks_got=%d timeouts=%d remote=%s marks_sent=%d marks_got=%d marks_lost=%d mark_off=%d mark_seen=%d\n",
+  f:write(string.format("%s tty_bytes=%d frames_sent=%d frames_held=%d acks_sent=%d acks_got=%d timeouts=%d remote=%s marks_sent=%d marks_got=%d marks_lost=%d mark_off=%d mark_seen=%d at=%d\n",
     tag, I._tty_bytes or 0, I._frames_sent or 0, I._frames_held or 0, I._acks_sent or 0, I._acks_got or 0,
     I._ack_timeouts or 0, tostring(I._remote_mode), I._marks_sent or 0, I._marks_got or 0, I._marks_lost or 0,
-    I._mark_off and 1 or 0, I._mark_seen and 1 or 0))
+    I._mark_off and 1 or 0, I._mark_seen and 1 or 0, math.floor((vim.uv.hrtime() - _G.__jnv_t0) / 1e6)))
   f:close()
 end
 -- every status request with the bytes written through nvim_ui_send up to and
@@ -142,6 +145,7 @@ local function put(name, s)
   local f = io.open(D .. "/" .. name, "a"); f:write(s); f:close()
 end
 local t0, written, reqs = vim.uv.hrtime(), 0, {}
+_G.__jnv_t0 = t0          -- (the stats line's at= is in the same clock)
 local function ms() return math.floor((vim.uv.hrtime() - t0) / 1e6) end
 local real_send = vim.api.nvim_ui_send
 vim.api.nvim_ui_send = function(s)
@@ -239,11 +243,38 @@ SH
 }
 
 phase 1 0 "$HOLD" 0 --read 4096 --delay-ms 4
-phase 2 1 10 10 --read 1024 --delay-ms 40
+phase 2 1 10 10 --read 1024 --delay-ms 40 --pace-log "$(q "$WORK/2/pace")"
 phase 3 1 10 10 --read 1024 --delay-ms 40 --hold-answers-ms 20000 --hold-until-frame-request \
-  --hold-log "$(q "$WORK/3/release")"
-phase 4 1 10 10 --read 1024 --delay-ms 40 --hold-answers-ms 40000 --hold-from-marker \
-  --hold-log "$(q "$WORK/4/release")"
+  --hold-log "$(q "$WORK/3/release")" --pace-log "$(q "$WORK/3/pace")"
+# Phase 4 asks for a marker answered after the late one by s2. The marker request rides the same link, behind a frame of
+# about 106 KB, so s1 and s2 are each 10 s apart at the relay's set pace (1 KB every 40 ms) plus the time the relay's
+# slower pace in this run took for a frame's bytes, as phases 2 and 3 hold their frame gaps: the slower of the paces
+# their relays measured (--pace-log; on GitHub's macOS runner 127 ms a KB, three times the set pace, and the request
+# was still in the link 27 s after the first answer). With no pace line from either, the set pace times the run's
+# machine factor (tests/lib/suite/machine_factor.sh).
+p4_wait() {
+  local f line ms="" m
+  for f in "$WORK/2/pace" "$WORK/3/pace"; do
+    [ -s "$f" ] || continue
+    line="$(grep '^pace ' "$f" | tail -n 1)"
+    m="$(printf '%s\n' "$line" | awk '{ for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+      if (v["full"] + 0 >= 1 && v["bytes"] + 0 >= 1 && v["read"] + 0 >= 1) printf "%.3f", v["s"] / v["bytes"] * 1024 * 1000 }')"
+    [ -n "$m" ] || continue
+    if [ -z "$ms" ] || awk -v a="$m" -v b="$ms" 'BEGIN { exit !(a > b) }'; then ms="$m"; fi
+  done
+  if [ -n "$ms" ]; then
+    awk -v m="$ms" 'BEGIN { over = m - 40; if (over < 0) over = 0; w = 10 + 106 * over / 1000; printf "%d %.1f\n", int(w) + (w > int(w)), m }'
+  else
+    jnv_machine_factor
+    echo "$(jnv_mf_scale 10) -"
+  fi
+}
+read -r P4_WAIT P4_PACE <<EOF_P4
+$(p4_wait)
+EOF_P4
+echo "phase 4 samples s1 and s2 ${P4_WAIT} s apart (the relays of phases 2 and 3 kept ${P4_PACE} ms a KB, set 40$( [ "$P4_PACE" != - ] || jnv_mf_note))"
+phase 4 1 "$P4_WAIT" "$P4_WAIT" --read 1024 --delay-ms 40 --hold-answers-ms 40000 --hold-from-marker \
+  --hold-log "$(q "$WORK/4/release")" --pace-log "$(q "$WORK/4/pace")"
 leak=0
 { [ -e "$WORK/1/leak" ] || [ -e "$WORK/2/leak" ] || [ -e "$WORK/3/leak" ] || [ -e "$WORK/4/leak" ]; } && leak=1
 jnv_tmux_stop || leak=1
@@ -294,6 +325,27 @@ def counted(ph):
             ans.append((int(t), d["k"], d["frames"], d["timeouts"], d["cum"], d["pane"]))
             MARK_OFF[(ph_key, int(t), d["k"])] = d.get("mo", 0)
     return ans, [int(x) for x in read("frames") if x.strip()]
+def pace_of(ph):
+    """The pace the relay of phase ph kept (its --pace-log line): s per byte measured and set, and
+    over, the s per byte beyond the set pace (0 when it kept it); None without a line or a whole read."""
+    p = os.path.join(W, ph, "pace")
+    lines = [l.split() for l in open(p).read().split("\n") if l.startswith("pace ")] if os.path.exists(p) else []
+    if not lines:
+        return None
+    d = dict(x.split("=", 1) for x in lines[-1][1:] if "=" in x)
+    try:
+        full, nbytes, secs = int(d["full"]), int(d["bytes"]), float(d["s"])
+        read, delay_ms = int(d["read"]), float(d["delay_ms"])
+    except (KeyError, ValueError):
+        return None
+    if full < 1 or nbytes < 1 or read < 1:
+        return None
+    meas, want = secs / nbytes, delay_ms / 1000.0 / read
+    return {"full": full, "meas": meas, "set": want, "over": max(0.0, meas - want)}
+def pace_note(pace):
+    if pace is None:
+        return "no pace line from the relay: the set pace is taken"
+    return "%d whole reads, %.1f ms a KB against the set %.1f ms" % (pace["full"], pace["meas"] * 1024e3, pace["set"] * 1024e3)
 def num(d, k):
     try: return float(d.get(k, ""))
     except (ValueError, AttributeError): return None
@@ -374,12 +426,34 @@ for ph in ("2", "3"):
     after_first = [t for t in fr2 if first is not None and t > first[0]]
     times = ([first[0]] if first else []) + after_first
     gaps = [b - a for a, b in zip(times, times[1:])]
-    chk(P + "after the first answer the gif went on, with no wait of more than 10 s for a frame (at least 2 frames)",
-        len(after_first) >= 2 and max(gaps) <= 10000,
-        "frames after the first answer (ms) %s, first answer at %s" % (after_first, first and first[0]))
+    # 10 s is the wait at the relay's set pace (1 KB every 40 ms: a frame of about 106 KB takes about 4.2 s
+    # of it). A relay that kept a slower pace in this run (a busy host makes its sleeps and its own work
+    # longer: on GitHub's macOS runner the pane got a frame in 13 s, a third of the set pace, and the relay
+    # measured 127 ms a KB on this Mac's efficiency cores) took that much longer for the same bytes, which
+    # is added: the bytes of the largest frame (what the editor wrote from one status request to the
+    # next) times the seconds a byte took beyond the set pace, as the relay measured it over the reads it
+    # found the link full for (pace_of). A wait of the editor's own adds to the gaps and to nothing else, so
+    # it fails as it did at the set pace.
+    pace = pace_of(ph)
+    rounds = [b[4] - a[4] for a, b in zip(ans2, ans2[1:]) if a[4] >= 0 and b[4] >= 0]
+    over_ms = (max(rounds) if rounds else 0) * pace["over"] * 1000 if pace else 0.0
+    print("  relay pace: %s" % pace_note(pace))
+    chk(P + "after the first answer the gif went on, with no wait for a frame of more than 10 s at the relay's set pace "
+        "(plus the %.0f ms the relay's slower pace took for a frame's bytes) (at least 2 frames)" % over_ms,
+        len(after_first) >= 2 and max(gaps) <= 10000 + over_ms,
+        "frames after the first answer (ms) %s, first answer at %s, largest wait %s ms, limit %.0f ms (%s)"
+        % (after_first, first and first[0], max(gaps) if gaps else None, 10000 + over_ms, pace_note(pace)))
     sent = None if None in (g("s1", "frames_sent"), g("s2", "frames_sent")) else g("s2", "frames_sent") - g("s1", "frames_sent")
-    chk(P + "the gif played on (a frame at least every 10 s)", sent is not None and sent >= 1,
-        "frames sent %s -> %s" % (g("s1", "frames_sent"), g("s2", "frames_sent")))
+    # s1 and s2 are 10 s apart: at the set pace a frame comes in that window. A relay that needs longer than
+    # that for a frame's bytes (its slower pace, as above) can let a window go by without one, so then the wait
+    # from the last frame up to s2 decides, by the same limit
+    at2 = g("s2", "at")
+    last = max([t for t in fr2 if at2 is not None and t <= at2] + ([first[0]] if first and at2 is not None and first[0] <= at2 else []),
+               default=None)
+    tail = None if at2 is None or last is None else at2 - last
+    chk(P + "the gif played on (a frame at least every 10 s at the relay's set pace, plus the %.0f ms its slower pace took for a frame's bytes)" % over_ms,
+        sent is not None and (sent >= 1 or (tail is not None and tail <= 10000 + over_ms)),
+        "frames sent %s -> %s, the last frame %s ms before s2" % (g("s1", "frames_sent"), g("s2", "frames_sent"), tail))
     r0, r2 = num(sm.get("s0", {}), "rss_kb"), num(sm.get("s2", {}), "rss_kb")
     chk(P + "the editor's memory stayed flat (under 20 MB more in 20 s)",
         None not in (r0, r2) and r2 - r0 < 20 * 1024, "rss %s -> %s KB" % (r0, r2))

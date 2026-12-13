@@ -87,7 +87,8 @@ M.config = {
   -- lua/jupynvim/notebook/keymaps.lua for the full default list. nil/missing
   -- leaves the default in place.
   keymaps = {},
-  -- Skip ALL default keybindings if you want to bind everything yourself.
+  -- Turn off every default keybinding. The actions named in `keymaps` above
+  -- are still bound, so true starts from no keys and adds only yours.
   disable_default_keymaps = false,
   -- Auto-detect a `.venv` (or `venv`, `env`, or Pixi's default env,
   -- `.pixi/envs/default`) next to the notebook or in any parent directory and
@@ -103,6 +104,14 @@ M.config = {
   -- for a server that supports it). Name a server here only when it should
   -- stay off notebooks; it still attaches to ordinary files.
   lsp_blocklist = {},
+  -- How long, in milliseconds, a Julia or R notebook's language servers wait
+  -- for the kernel's own Julia or R to say which project and libraries the
+  -- kernel has (lsp/env.lua). A probe that runs longer is stopped and the
+  -- server starts without them (one warning in the log). Raise it where a first
+  -- start of Julia or R is slow, a network home or a cluster's module for
+  -- example. A number of at least 1, a fraction dropped; any other value is
+  -- refused: the default stays and :checkhealth jupynvim says why.
+  lsp_env_timeout_ms = 10000,
   -- Named remote profiles for :JupynvimOpenRemote. Each entry maps an alias
   -- (used as `alias:relative/path` in the command) to a connection spec.
   -- Example:
@@ -544,13 +553,16 @@ end
 local function owned_nb(p, from)
   for buf, nb in pairs(Notebook.all()) do
     if nb.session_id == p.session_id then
-      -- Compared with the client registered for its backend, live or not:
-      -- the exit callback clears a client's job at once, while its last
-      -- events and its on_exit (which unregisters it) are still queued, and
-      -- those last events are its own.
+      -- Compared with the client registered for its backend. A backend that
+      -- exited has left routing by then (on_gone, in the exit callback, so
+      -- that nothing asks the dead one for anything), while what it wrote
+      -- before it exited is still being read and handled (rpc.lua, M.spawn):
+      -- those events are the notebook's own as long as its session lives on
+      -- that backend (nb.client, until a restore moves it to another one).
+      -- Session ids are a backend's own, so one from any other is foreign.
       local own
       if nb.alias then own = M.clients[nb.alias] else own = M.client end
-      if from and own ~= from then return nil, "foreign" end
+      if from and own ~= from and not (from.dead and nb.client == from) then return nil, "foreign" end
       return nb, buf
     end
   end
