@@ -36,6 +36,7 @@
 -- here runs, and image.lua behaves as it does outside tmux.
 
 local M = {}
+local Term = require("jupynvim.notebook.image_term")
 
 -- The tmux program, a list of words (a spec puts a scripted one here).
 M._cmd = { "tmux" }
@@ -70,7 +71,8 @@ M.HOOKS = { "client-attached", "client-detached", "client-session-changed", "ses
 -- #{allow-passthrough} is empty in a tmux that has no such option (before 3.3), #{window_active_clients} before 3.2
 local FMT_S = table.concat({ "S", "#{session_id}", "#{window_active_clients}", "#{window_zoomed_flag}", "#{pane_active}",
   "#{pane_in_mode}", "#{version}", "#{session_attached}", "#{window_active}", "#{allow-passthrough}" }, "\t")
-local FMT_C = table.concat({ "C", "#{client_pid}", "#{client_tty}", "#{client_termtype}", "#{client_created}" }, "\t")
+local FMT_C = table.concat({ "C", "#{client_pid}", "#{client_tty}", "#{client_termtype}", "#{client_created}",
+  "#{client_termname}" }, "\t")
 local SEP_W, SEP_S = "JNV-SEP-W", "JNV-SEP-S"
 
 M.state = { known = false, passthrough = "", clients = {}, names = {}, visible = true, hidden = false }
@@ -130,10 +132,18 @@ function M.parse(out)
         passthrough = (pass == "on" or pass == "off" or pass == "all") and pass or "",
       }
     elseif f[1] == "C" then
-      local c = { pid = f[2] or "", tty = f[3] or "", termtype = f[4] or "", created = f[5] or "" }
+      local c = { pid = f[2] or "", tty = f[3] or "", termtype = f[4] or "", created = f[5] or "",
+                  termname = f[6] or "" }
       c.key = c.pid .. ":" .. c.tty .. ":" .. c.created
       clients[#clients + 1] = c
-      if c.termtype ~= "" then names[#names + 1] = c.termtype else unnamed = unnamed + 1 end
+      if c.termtype ~= "" then
+        names[#names + 1] = c.termtype
+      elseif c.termname ~= ""
+          and (Term.of_env(function(k) return k == "TERM" and c.termname or nil end, true)) == "kitty" then
+        names[#names + 1] = (Term.of_name(c.termname)) == "kitty" and c.termname or ("kitty (" .. c.termname .. ")")
+      else
+        unnamed = unnamed + 1
+      end
     end
   end
   if not st or not st.session or st.session == "" then return nil end

@@ -165,6 +165,23 @@ do
   chk("K4 nothing is unknown", of_env({}, true) == "unknown")
 end
 
+-- ══ R. tui_no_rgb ═════════════════════════════════════════════════════════
+do
+  chk("R1 real TUI with termguicolors off and ui.rgb false is true",
+    T.tui_no_rgb(false, { { stdout_tty = true, rgb = false } }) == true)
+  chk("R2 real TUI lag case (termguicolors off while ui.rgb is still true) is true",
+    T.tui_no_rgb(false, { { stdout_tty = true, rgb = true } }) == true)
+  chk("R3 termguicolors on is false regardless of ui.rgb",
+    T.tui_no_rgb(true, { { stdout_tty = true, rgb = false } }) == false
+      and T.tui_no_rgb(true, { { stdout_tty = true, rgb = true } }) == false)
+  chk("R4 headless (no UIs or nil) is false",
+    T.tui_no_rgb(false, {}) == false and T.tui_no_rgb(false, nil) == false)
+  chk("R5 synthetic spec UI stub (stdout_tty true, rgb nil) is false",
+    T.tui_no_rgb(false, { { chan = 1, stdout_tty = true, width = 80, height = 24 } }) == false)
+  chk("R6 non-TTY GUI UI with rgb false is false",
+    T.tui_no_rgb(false, { { chan = 7, stdout_tty = false, rgb = false } }) == false)
+end
+
 if fails == 0 then
   io.write("\nALL IMAGE-TERM CHECKS PASSED\n")
   vim.cmd("qa!")

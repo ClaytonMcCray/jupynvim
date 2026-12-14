@@ -24,7 +24,7 @@ A kernel is the program that runs your code.
 
 ## Images
 
-**Images are colored blocks.** Either your terminal can't show real images, or tmux holds them back. Ghostty 1.3 or newer and kitty can show them. In tmux, add `set -g allow-passthrough on` to your `tmux.conf`. See [Images](images.md).
+**Images are colored blocks.** Either your terminal can't show real images, tmux holds them back, or 24-bit color (`termguicolors`) is off. Ghostty 1.3 or newer and kitty can show them. In tmux, add `set -g allow-passthrough on` to your `tmux.conf`, and over SSH add `set -as terminal-features ",xterm-kitty:RGB"` (or `",xterm-ghostty:RGB"`) or `vim.opt.termguicolors = true` in your Neovim config so placeholder colors work. See [Images](images.md).
 
 **There are stray characters on the screen while a GIF plays.** This happens on Neovim 0.11. Run `:JupynvimPauseAnimations` and then `:mode`. Neovim 0.12 doesn't have the problem.
 

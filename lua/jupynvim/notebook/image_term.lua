@@ -85,4 +85,17 @@ function M.of_name(name)
   return "other", s
 end
 
+-- True when a real terminal UI is attached and 'termguicolors' (`tgc`) is off.
+-- Real TUIs expose boolean `ui.rgb` (which lags `OptionSet` by ~50 ms on `:set notermguicolors`),
+-- whereas `--headless` has `uis == {}` and synthetic spec stubs have `ui.rgb == nil`.
+function M.tui_no_rgb(tgc, uis)
+  if tgc or type(uis) ~= "table" then return false end
+  for _, ui in ipairs(uis) do
+    if type(ui) == "table" and ui.stdout_tty and type(ui.rgb) == "boolean" then
+      return true
+    end
+  end
+  return false
+end
+
 return M

@@ -8026,4 +8026,396 @@ do
   Job.prepare = prep_sg
 end
 
+-- ══ SSH + tmux no-lib refresh, per-chunk DCS passthrough, and termguicolors ══
+do
+  local function check_dcs(wire)
+    local pos, n_dcs, max_len, unwrapped = 1, 0, 0, {}
+    while pos <= #wire do
+      if wire:sub(pos, pos + 6) ~= "\27Ptmux;" then return false, 0, 0, "non-DCS bytes at " .. pos end
+      local j, closed = pos + 7, false
+      while j <= #wire do
+        local b = wire:byte(j)
+        if b == 27 then
+          local nb = wire:byte(j + 1)
+          if nb == 27 then
+            unwrapped[#unwrapped + 1] = "\27"
+            j = j + 2
+          elseif nb == 92 then
+            j = j + 2
+            closed = true
+            break
+          else
+            return false, n_dcs, max_len, "unescaped ESC at " .. j
+          end
+        else
+          unwrapped[#unwrapped + 1] = wire:sub(j, j)
+          j = j + 1
+        end
+      end
+      if not closed then return false, n_dcs, max_len, "unclosed DCS" end
+      local len = j - pos
+      if len > max_len then max_len = len end
+      n_dcs = n_dcs + 1
+      pos = j
+    end
+    return true, n_dcs, max_len, table.concat(unwrapped)
+  end
+
+  local saved_list_uis = vim.api.nvim_list_uis
+  local saved_tgc = vim.o.termguicolors
+  local saved_notice = J._notice
+  local saved_notify = vim.notify
+  local saved_in_tmux = Image._in_tmux
+  local saved_wait_ms = Image._tgc_wait_ms
+  local saved_was_set = Image._tgc_was_set
+  local saved_tmux = {
+    start = R.tmux.start, poke = R.tmux.poke, ready = R.tmux.ready, when_ready = R.tmux.when_ready,
+    state = vim.deepcopy(R.tmux.state),
+  }
+  local ok_sec, err_sec = xpcall(function()
+    local notices = {}
+    J._notice = function(lvl, msg, forms, full)
+      notices[#notices + 1] = { lvl = lvl, msg = msg, forms = forms, full = full }
+    end
+    vim.notify = function() end
+    local ui_rgb = nil
+    vim.api.nvim_list_uis = function()
+      if not tty_ui then return {} end
+      local u = { chan = 1, stdout_tty = true, width = 80, height = 24 }
+      if ui_rgb ~= nil then u.rgb = ui_rgb end
+      return { u }
+    end
+
+    -- 1. No-lib refresh on tmux client identification + same_src guard across termguicolors toggle
+    do
+      fresh_state()
+      local restore_env = fx.env(fx.plain({ TERM = "tmux-256color" }))
+      Image._native_off = true
+      Image._in_tmux = true
+      Image.set_medium(nil)
+      R.client_names, R.graphics, R.why, R.tmux_pass, R.tmux_started = nil, nil, nil, "on", true
+      R.tmux.start = function() end
+      R.tmux.poke = function() end
+      R.tmux.ready = function() return true end
+      R.tmux.state = { known = true, passthrough = "on", clients = { { key = "c1" } }, names = {}, answers = true }
+      Image._tgc_was_set, R.tgc_settled, R.tgc_block, R.rgb_told = true, true, false, nil
+      ui_rgb = true
+      Image._ui_changed()
+      vim.o.termguicolors = true
+      local b64_png = vim.base64.encode(fresh(80, 60))
+      local ref_n = 0
+      local function req_nolib()
+        return Image.request("ssh_nolib", b64_png, {
+          max_cols = 80, mime = "image/png",
+          refresh = function() ref_n = ref_n + 1; req_nolib() end,
+        })
+      end
+      req_nolib()
+      local e = R.entries.ssh_nolib
+      local initially_text = e ~= nil and e.renderer == "text" and e.img ~= nil and e.img.missing == true
+      reset()
+      Image._set_client_names({ "kitty (xterm-kitty)" })
+      local upgraded = wait(function() return Image.image_state("ssh_nolib") == "up" end, 3000)
+      local uploaded_f100 = false
+      for _, w in ipairs(ui_out) do
+        if fx.unwrap(w):find("a=t,f=100,", 1, true) then uploaded_f100 = true end
+      end
+      chk("SSH1 no-lib PNG settles as text while tmux client is unknown, then refreshes and uploads f=100 once kitty is named",
+        initially_text and ref_n >= 1 and upgraded and uploaded_f100 and e.renderer == "placeholder",
+        vim.inspect({ initially_text, ref_n, upgraded, uploaded_f100, e and e.renderer, e and e.img and e.img.state }))
+
+      -- Toggle termguicolors off (same_src while lib_mode() == "off") -> show_missing deletes old image, then back on -> re-uploads
+      notices = {}
+      reset()
+      vim.o.termguicolors = false
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      local dropped_to_missing = wait(function()
+        return R.entries.ssh_nolib and R.entries.ssh_nolib.renderer == "text"
+          and R.entries.ssh_nolib.img and R.entries.ssh_nolib.img.missing == true
+      end, 3000)
+      local deleted_old = false
+      for _, w in ipairs(ui_out) do
+        if fx.unwrap(w):find("a=d,d=I,", 1, true) then deleted_old = true end
+      end
+      local no_stale_shown = R.entries.ssh_nolib and R.entries.ssh_nolib.shown == nil and Image.stats().images == 0
+      local rows_missing = Image.rows("ssh_nolib", "")
+      local shows_missing_row = rows_missing and rows_missing[1] and rows_missing[1][2]
+        and tostring(rows_missing[1][2][1]):find("needs libjupynvim", 1, true) ~= nil
+      reset()
+      vim.o.termguicolors = true
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      local restored_up = wait(function() return Image.image_state("ssh_nolib") == "up" end, 3000)
+      local reuploaded = false
+      for _, w in ipairs(ui_out) do
+        if fx.unwrap(w):find("a=t,f=100,", 1, true) then reuploaded = true end
+      end
+      chk("SSH2 no-lib same_src deletes old image on show_missing (notermguicolors) and re-uploads img.b64 on termguicolors",
+        dropped_to_missing and deleted_old and no_stale_shown and shows_missing_row and restored_up and reuploaded and #notices == 1,
+        vim.inspect({ dropped_to_missing, deleted_old, no_stale_shown, shows_missing_row, restored_up, reuploaded, #notices }))
+      restore_env()
+      Image.release("ssh_nolib")
+    end
+
+    -- 2. Dynamic Image._in_tmux = true per-chunk DCS wrapping across _upload_off and send_picture, while _tmux_wrap stays single-DCS
+    do
+      fresh_state()
+      ui_rgb = nil
+      vim.o.termguicolors = true
+      Image._in_tmux = true
+      Image._native_off = true
+      local big_b64 = vim.base64.encode(string.rep("0123456789abcdef", 55000)) -- > 1.1 MB base64
+      reset()
+      local img_off = {
+        renderer = "placeholder", box = { cols = 40, rows = 20 }, b64 = big_b64,
+        state = "sized", refs = {}, keys = {}, callbacks = {},
+      }
+      local ok_off = Image._upload_off(img_off)
+      local dcs_ok1, n_dcs1, max1 = check_dcs(table.concat(ui_out))
+      chk("SSH3 dynamic Image._in_tmux wraps _upload_off (>1.1 MB b64) in per-chunk DCS envelopes < 8192 B",
+        ok_off and dcs_ok1 and n_dcs1 > 250 and max1 < 8192,
+        vim.inspect({ ok_off, dcs_ok1, n_dcs1, max1 }))
+      if img_off.image_id then Image._free_id(img_off.image_id); R.by_id[img_off.image_id] = nil end
+
+      -- Replace-mode R.send_picture with >1.1 MB b64
+      reset()
+      Image._mark_off = true
+      local pic_ok = R.send_picture({
+        img = { image_id = 4242, renderer = "placeholder", box = { cols = 40, rows = 20 } },
+        bytes = big_b64,
+      })
+      local pic_wire = {}
+      for _, w in ipairs(ui_out) do
+        if w ~= "\27[5n" then pic_wire[#pic_wire + 1] = w end
+      end
+      local dcs_ok2, n_dcs2, max2 = check_dcs(table.concat(pic_wire))
+      chk("SSH4 dynamic Image._in_tmux wraps R.send_picture (>1.1 MB b64) in per-chunk DCS envelopes < 8192 B",
+        pic_ok == true and dcs_ok2 and n_dcs2 > 250 and max2 < 8192,
+        vim.inspect({ pic_ok, dcs_ok2, n_dcs2, max2 }))
+
+      -- Image._tmux_wrap stays single-DCS (preserving M1/M2)
+      Image._native_off = false
+      local multi_raw = "\27_Ga=t,m=1;AAAA\27\\\27_Gm=0;BBBB\27\\"
+      local single_wrapped = Image._tmux_wrap(multi_raw)
+      local dcs_ok3, n_dcs3, _, rt3 = check_dcs(single_wrapped)
+      chk("SSH5 Image._tmux_wrap stays single-DCS on multi-APC input",
+        dcs_ok3 and n_dcs3 == 1 and rt3 == multi_raw,
+        vim.inspect({ dcs_ok3, n_dcs3, rt3 == multi_raw }))
+
+      -- R.tmux_wrap_chunks edge cases: prefix/suffix, unterminated trailing APC, and internal ESC fallback
+      local pfx_sfx = "\27[s\27_Ga=t;AA\27\\\27_Gm=0;BB\27\\\27[u"
+      local e1_ok, e1_n, _, e1_rt = check_dcs(R.tmux_wrap_chunks(pfx_sfx))
+      local unterm = "\27_Ga=t;AA\27\\\27_Gm=0;BB"
+      local e2_ok, e2_n, _, e2_rt = check_dcs(R.tmux_wrap_chunks(unterm))
+      local nested = "\27_Ga=t;A\27X\27\\\27_Gm=0;BB\27\\"
+      local e3_ok, e3_n, _, e3_rt = check_dcs(R.tmux_wrap_chunks(nested))
+      chk("SSH5b R.tmux_wrap_chunks handles prefix/suffix, unterminated tail, and internal ESC fallback cleanly",
+        e1_ok and e1_n == 4 and e1_rt == pfx_sfx
+          and e2_ok and e2_n == 2 and e2_rt == unterm
+          and e3_ok and e3_n == 2 and e3_rt == nested,
+        vim.inspect({ e1_ok, e1_n, e2_ok, e2_n, e3_ok, e3_n }))
+      Image._in_tmux = false
+    end
+
+    -- 3. Startup settle guard: termguicolors=false with was_set=false stays false during settle window; OptionSet cancels cleanly
+    do
+      fresh_state()
+      Image._in_tmux = false
+      ui_rgb = false
+      Image._ui_changed()
+      vim.o.termguicolors = false
+      Image._tgc_was_set = false
+      Image._tgc_wait_ms = 200
+      R.tgc_settled, R.tgc_entered, R.tgc_block, R.rgb_told = nil, nil, false, nil
+      notices = {}
+      local real_ra = Image._refresh_all
+      local ra_n = 0
+      Image._refresh_all = function() ra_n = ra_n + 1; return real_ra() end
+      Image.request("tgc_settle", fresh(80, 60), { max_cols = 80 })
+      local before_enter = R.no_rgb() == false and R.tgc_vimenter ~= nil and R.tgc_timer == nil
+      vim.api.nvim_exec_autocmds("VimEnter", {})
+      local during_window = R.no_rgb() == false and R.tgc_vimenter == nil and R.tgc_entered == true and R.tgc_timer ~= nil
+      vim.o.termguicolors = true
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      local cancelled = R.tgc_timer == nil and R.tgc_settled == true
+      vim.wait(260)
+      chk("SSH6 startup settle guard waits for VimEnter + timer and OptionSet termguicolors=true cancels with 0 warnings/refreshes",
+        before_enter and during_window and cancelled and #notices == 0 and ra_n == 0,
+        vim.inspect({ before_enter, during_window, cancelled, #notices, ra_n }))
+
+      -- Timer expiry without termguicolors turning on settles into text mode and emits 1 notice
+      vim.o.termguicolors = false
+      Image._tgc_was_set = false
+      Image._tgc_wait_ms = 40
+      R.tgc_settled, R.tgc_block, R.rgb_told = nil, false, nil
+      notices, ra_n = {}, 0
+      local armed = R.no_rgb() == false and R.tgc_timer ~= nil
+      local expired = wait(function() return R.tgc_settled == true end, 1000)
+      chk("SSH6b startup settle timer expiry falls back to text mode, refreshes once, and emits 1 notice",
+        armed and expired and R.no_rgb() == true and Image.graphics() == false
+          and Image.why() == R.NO_RGB_WHY and ra_n == 1 and #notices == 1,
+        vim.inspect({ armed, expired, R.tgc_settled, Image.graphics(), Image.why(), ra_n, #notices }))
+      Image._refresh_all = real_ra
+      Image.release("tgc_settle")
+    end
+
+    -- 4. Mid-session :set notermguicolors lag (ui.rgb still true), M.why(), User JupynvimGraphics, lazy notice, code-only, other terminal, tmux passthrough off
+    do
+      fresh_state()
+      Image._in_tmux = false
+      ui_rgb = true
+      Image._ui_changed()
+      vim.o.termguicolors = true
+      Image._tgc_was_set, R.tgc_settled, R.tgc_block, R.rgb_told = true, true, false, nil
+      R.graphics, R.why = true, "the terminal confirmed shared memory (TERM=xterm-kitty)"
+      local tgc_ref, gfx_ev = 0, {}
+      local au_id = vim.api.nvim_create_autocmd("User", {
+        pattern = "JupynvimGraphics",
+        callback = function(ev) gfx_ev[#gfx_ev + 1] = ev.data end,
+      })
+      local raw_img = fresh(80, 60)
+      local function req_tgc()
+        Image.request("tgc_mid", raw_img, { max_cols = 80, refresh = function() tgc_ref = tgc_ref + 1; req_tgc() end })
+      end
+      req_tgc()
+      wait(function() return Image.image_state("tgc_mid") == "up" end, 3000)
+      notices = {}
+      vim.o.termguicolors = false
+      -- ui_rgb is STILL true here (simulating the ~50 ms TUI rgb option lag)
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      local switched_text = wait(function() return R.entries.tgc_mid and R.entries.tgc_mid.renderer == "text" end, 3000)
+      local why_now = Image.why()
+      chk("SSH7 mid-session notermguicolors (while ui.rgb is still true) switches to text, updates graphics()/why(), emits JupynvimGraphics and 1 notice",
+        switched_text and Image.graphics() == false and Image.supported() == false
+          and why_now == R.NO_RGB_WHY and not why_now:find("the terminal confirmed", 1, true)
+          and tgc_ref >= 1 and #gfx_ev == 1 and gfx_ev[1].graphics == false and #notices == 1,
+        vim.inspect({ switched_text, Image.graphics(), Image.supported(), why_now, tgc_ref, gfx_ev, #notices }))
+
+      -- Late probe confirmation while termguicolors is off stores R.graphics = true without emitting contradictory JupynvimGraphics { graphics = true }
+      gfx_ev = {}
+      R.graphics = false
+      R.late = {
+        over = true,
+        steps = {
+          { kind = "shm", qid = 9991, st = "no", expired = true },
+          { kind = "file", qid = 9992, st = "no", expired = true },
+          { kind = "direct", qid = 9993, st = "no", expired = true },
+        },
+      }
+      answer("\27_Gi=9991;OK\27\\")
+      local suppressed_late = R.graphics == true and Image.medium() == "shm" and Image.graphics() == false and #gfx_ev == 0
+      vim.o.termguicolors = true
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      local emitted_on_tgc = #gfx_ev == 1 and gfx_ev[1].graphics == true and gfx_ev[1].medium == "shm"
+      vim.o.termguicolors = false
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      R.late = nil
+      chk("SSH7b late probe confirmation while termguicolors is off emits 0 JupynvimGraphics events until termguicolors turns on",
+        suppressed_late and emitted_on_tgc, vim.inspect({ suppressed_late, emitted_on_tgc, gfx_ev }))
+
+      -- Refused non-base64 payload in no-lib mode does not emit RGB notice
+      local prev_off = Image._native_off
+      Image._native_off = true
+      R.rgb_told, notices = nil, {}
+      Image.request("tgc_bad_b64", "AAAA\27\\BBBB", { max_cols = 80, mime = "image/png", renderer = "placeholder" })
+      chk("SSH7c refused non-base64 request does not emit termguicolors notice",
+        R.entries.tgc_bad_b64 ~= nil and R.entries.tgc_bad_b64.refused == true and #notices == 0,
+        vim.inspect({ R.entries.tgc_bad_b64 and R.entries.tgc_bad_b64.refused, #notices }))
+      Image.release("tgc_bad_b64")
+      Image._native_off = prev_off
+
+      -- M._request_lazy also triggers notice
+      R.rgb_told, notices = nil, {}
+      Image.request("tgc_lazy", { jnv_ref = { id = 1 }, w = 80, h = 60 }, { max_cols = 80, mime = "image/png" })
+      chk("SSH8 M._request_lazy emits termguicolors notice when images are shown as text",
+        #notices == 1, vim.inspect(#notices))
+      Image.release("tgc_lazy")
+      Image.release("tgc_mid")
+
+      -- Code-only buffer (no entries): zero notices and zero tmux starts on OptionSet
+      local tmux_starts = 0
+      R.tmux.start = function() tmux_starts = tmux_starts + 1 end
+      Image._in_tmux = true
+      R.tmux_started = nil
+      R.tmux.state = { known = false, passthrough = "", clients = {}, names = {} }
+      R.rgb_told, notices = nil, {}
+      Image.clear_all()
+      vim.o.termguicolors = true
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      vim.o.termguicolors = false
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      chk("SSH9 code-only buffer emits 0 notices and 0 tmux probes on termguicolors toggle",
+        #notices == 0 and tmux_starts == 0, vim.inspect({ #notices, tmux_starts }))
+
+      -- allow-passthrough off suppresses RGB notice (no double-notice), then turning passthrough on or tmux client reattach keeps settled notermguicolors without re-arming timer
+      R.tmux_started = true
+      R.tmux.state = { known = true, passthrough = "off", clients = { { key = "c1" } }, names = { "ghostty 1.3.1" }, answers = true }
+      R.tmux_pass, R.tmux_told, R.rgb_told, R.client_names = "off", true, nil, { "ghostty 1.3.1" }
+      Image._tgc_was_set, R.tgc_settled, R.tgc_block = false, true, true
+      R.stop_tgc_timer()
+      notices = {}
+      Image.request("tgc_tmux", raw_img, { max_cols = 80 })
+      local sup_off = #notices == 0
+      reset()
+      R.tmux.state.passthrough = "on"
+      Image._tmux_pass("on", "off")
+      local pass_on_ok = R.tgc_settled == true and R.tgc_timer == nil and Image.supported() == false
+        and #ui_out == 0 and #notices == 1
+      reset()
+      Image._tmux_state({ hidden = false, enter = true })
+      local reattach_ok = R.tgc_settled == true and R.tgc_timer == nil and Image.supported() == false
+        and #ui_out == 0
+      chk("SSH10 allow-passthrough off suppresses RGB notice, and passthrough on / tmux client reattach keep settled notermguicolors with 0 probes and 1 synchronous notice",
+        sup_off and pass_on_ok and reattach_ok,
+        vim.inspect({ sup_off, pass_on_ok, reattach_ok, R.tgc_settled, R.tgc_timer ~= nil, Image.supported(), #ui_out, #notices }))
+      Image.release("tgc_tmux")
+
+      -- "other" terminal reports not-kitty/Ghostty in why(), emits 0 notices/refreshes/events on termguicolors toggle
+      Image._in_tmux = false
+      local restore_other = fx.env(fx.plain({ TERM_PROGRAM = "WezTerm" }))
+      R.graphics, R.why, R.rgb_told, notices, gfx_ev = nil, nil, nil, {}, {}
+      vim.o.termguicolors = true
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      vim.o.termguicolors = false
+      vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+      chk("SSH11 other terminal reports not Ghostty/kitty in why() and stays silent on termguicolors toggle",
+        Image.why():find("not Ghostty or kitty", 1, true) ~= nil and #notices == 0 and #gfx_ev == 0,
+        vim.inspect({ Image.why(), #notices, #gfx_ev }))
+      restore_other()
+
+      -- health._images warns about termguicolors even when libjupynvim is missing
+      local real_nstat = N.status
+      N.status = function() local s = vim.deepcopy(real_nstat()); s.state = "missing"; return s end
+      local hlines = {}
+      local hh = {
+        start = function(m) hlines[#hlines + 1] = "START " .. m end,
+        ok = function(m) hlines[#hlines + 1] = "OK " .. m end,
+        info = function(m) hlines[#hlines + 1] = "INFO " .. m end,
+        warn = function(m) hlines[#hlines + 1] = "WARN " .. m end,
+        error = function(m) hlines[#hlines + 1] = "ERROR " .. m end,
+      }
+      require("jupynvim.health")._images(hh)
+      N.status = real_nstat
+      local hall = table.concat(hlines, "\n")
+      chk("SSH12 health._images warns about termguicolors even when libjupynvim is missing",
+        hall:find("WARN images: 'termguicolors' is off", 1, true) ~= nil, hall)
+
+      pcall(vim.api.nvim_del_autocmd, au_id)
+    end
+  end, debug.traceback)
+  R.stop_tgc_timer()
+  vim.api.nvim_list_uis = saved_list_uis
+  Image._ui_changed()
+  vim.o.termguicolors = saved_tgc
+  J._notice = saved_notice
+  vim.notify = saved_notify
+  Image._in_tmux = saved_in_tmux
+  Image._tgc_wait_ms = saved_wait_ms
+  Image._tgc_was_set = saved_was_set
+  R.tgc_settled, R.tgc_entered, R.tgc_block, R.rgb_told = nil, nil, nil, nil
+  R.tmux.start, R.tmux.poke, R.tmux.ready, R.tmux.when_ready = saved_tmux.start, saved_tmux.poke, saved_tmux.ready, saved_tmux.when_ready
+  R.tmux.state = saved_tmux.state
+  fresh_state()
+  chk("SSH + tmux + termguicolors section ran to the end", ok_sec, tostring(err_sec))
+end
+
 fx.T.finish(fails, "ALL IMAGE-PIPELINE CHECKS PASSED (part 2)", "IMAGE-PIPELINE")

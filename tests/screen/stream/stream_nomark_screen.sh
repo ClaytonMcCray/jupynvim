@@ -12,11 +12,11 @@
 # now asks the running tmux for its version once, and for a version before
 # 3.2 starts with the query off.
 #
-# The editor believes it runs in tmux 3.1c: its environment names a tmux
-# socket (nothing wraps the escapes: the passthrough is off), the module is
-# told it is inside tmux (the passthrough switch would say otherwise), and
-# the commands it runs for the version are stand-ins: the running server
-# says 3.1c, the tmux binary on PATH says 3.5a (so the server decides). An
+# The editor believes it runs in tmux 3.1c: JUPYNVIM_DISABLE_TMUX_PASSTHROUGH=1
+# keeps image_tmux pane queries off while I._in_tmux = true wraps writes for
+# tmux passthrough and asks the running server's version, and the commands it
+# runs for the version are stand-ins: the running server says 3.1c, the tmux
+# binary on PATH says 3.5a (so the server decides). An
 # interactive bash runs behind tests/lib/stream/tty_relay.py --drop-xtversion (the
 # terminal's answers to XTVERSION never reach the program, as if the terminal
 # gave none) in a private tmux pane whose raw output is logged (pipe-pane).

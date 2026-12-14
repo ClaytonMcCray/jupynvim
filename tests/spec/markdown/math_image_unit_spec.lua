@@ -2412,6 +2412,193 @@ section("M35. health._math scale, _measure_cell, and unasked library invariant",
   chk("M35 ran to the end", ok, tostring(err))
 end)
 
+section("M36. tmux discovery, per-chunk DCS passthrough, and termguicolors handling", function()
+  local R = Image._registry
+  local saved_env = {
+    TERM = vim.env.TERM, TERM_PROGRAM = vim.env.TERM_PROGRAM,
+    KITTY_WINDOW_ID = vim.env.KITTY_WINDOW_ID, GHOSTTY_RESOURCES_DIR = vim.env.GHOSTTY_RESOURCES_DIR,
+    TMUX = vim.env.TMUX,
+  }
+  local saved_list_uis = vim.api.nvim_list_uis
+  local saved_ui_send = vim.api.nvim_ui_send
+  local saved_tgc = vim.o.termguicolors
+  local saved_nat = package.loaded["jupynvim.native"]
+  local saved_st = {
+    in_tmux = Image._in_tmux, tmux_start = Image.tmux_start, r_tmux_start = R.tmux_start,
+    client_names = R.client_names, graphics = R.graphics, why = R.why, tmux_pass = R.tmux_pass,
+    tmux_started = R.tmux_started, tgc_was_set = Image._tgc_was_set, tgc_settled = R.tgc_settled,
+    tgc_block = R.tgc_block, rgb_told = R.rgb_told, wanted_rgb = R.math.wanted_rgb,
+    tmux_state = R.tmux and vim.deepcopy(R.tmux.state),
+    tmux_summary = R.tmux and R.tmux.summary,
+  }
+  local ok, err = xpcall(function()
+    local fake_nat = new_fake()
+    fresh(fake_nat, { renderer = "auto" })
+    package.loaded["jupynvim.native"] = fake_nat
+    vim.env.TERM = "tmux-256color"
+    vim.env.TERM_PROGRAM, vim.env.KITTY_WINDOW_ID, vim.env.GHOSTTY_RESOURCES_DIR = nil, nil, nil
+    Image._in_tmux = true
+    R.client_names, R.graphics, R.why, R.tmux_pass = nil, nil, nil, nil
+    R.tgc_settled, R.tgc_block, R.rgb_told, R.math.wanted_rgb = nil, nil, nil, nil
+    Image._tgc_was_set = true
+    local kicks = 0
+    Image.tmux_start = function() kicks = kicks + 1 end
+    R.tmux_start = function() end
+
+    -- status(), code-only, plain markdown (including fenced code mentioning math), edited math cell, and Neovim 0.11 auto never start tmux discovery
+    local _ = MI.status()
+    local nb_code = new_nb({ { id = "c1", cell_type = "code", source = "x = 1", blocks = {} } })
+    local nb_plain = new_nb({
+      md("p1", {}, "just plain prose"),
+      md("p2", {}, "prose about mathematics\n```python\nimport math\n```"),
+    })
+    local nb_math = new_nb({ md("m1", { "x^2" }, "$$x^2$$") })
+    local nb_fence_math = new_nb({ md("mf1", {}, "```math\nx^2\n```") })
+    MI.begin(nb_code)
+    MI.begin(nb_plain)
+    MI.begin(nb_math, nil, 1)
+    vim.api.nvim_ui_send = nil
+    MI.begin(nb_math)
+    vim.api.nvim_ui_send = saved_ui_send
+    chk("M36.1 status(), code-only, plain/fenced-code markdown, edited cell, and Neovim 0.11 auto do not start tmux discovery",
+      kicks == 0, "kicks = " .. kicks)
+
+    -- math-markdown begin starts tmux discovery even while Image._no_rgb() is true (including ```math fence)
+    local fake_rgb = false
+    vim.api.nvim_list_uis = function() return { { chan = 1, stdout_tty = true, rgb = fake_rgb, width = 80, height = 24 } } end
+    Image._ui_changed()
+    vim.o.termguicolors = false
+    R.tgc_settled = nil
+    local r_norgb = MI.begin(nb_math)
+    local r_fence = MI.begin(nb_fence_math)
+    chk("M36.2 math-markdown begin ($$ and fenced math) starts tmux discovery even while termguicolors is off",
+      r_norgb == nil and r_fence == nil and kicks == 2 and (MI.status().why or ""):find("termguicolors", 1, true) ~= nil,
+      vim.inspect({ r_norgb, r_fence, kicks, MI.status().why }))
+
+    -- turn termguicolors on, then tmux names kitty -> refreshes math and activates placeholders
+    vim.o.termguicolors = true
+    vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+    local r_before = refreshed_buf[nb_math.buf] or 0
+    Image._set_client_names({ "kitty (xterm-kitty)" })
+    local r_after = refreshed_buf[nb_math.buf] or 0
+    activate(nb_math)
+    local r_active = MI.begin(nb_math)
+    chk("M36.3 tmux naming kitty (xterm-kitty) refreshes math and activates placeholders",
+      r_after > r_before and r_active ~= nil,
+      vim.inspect({ r_before, r_after, r_active ~= nil }))
+
+    -- R.math_upload_slot with 1.1 MB b64 in tmux emits only bounded per-chunk DCS envelopes
+    reset_out()
+    local big_b64 = string.rep("A", 1150000)
+    local big_id
+    Image.ensure_transmitted(slot(nb_math.buf, "m1", 1), big_b64, function(id) big_id = id end,
+      { renderer = "placeholder", rows = 4, cols = 20, content_id = "big_math_1" })
+    local all_wire = table.concat(ui_out)
+    local pos, n_dcs, max_dcs, bare_bytes, ok_dcs = 1, 0, 0, 0, true
+    while pos <= #all_wire do
+      if all_wire:sub(pos, pos + 6) ~= "\27Ptmux;" then
+        bare_bytes = bare_bytes + 1
+        ok_dcs = false
+        break
+      end
+      local j, closed = pos + 7, false
+      while j <= #all_wire do
+        local b = all_wire:byte(j)
+        if b == 27 then
+          local nb_b = all_wire:byte(j + 1)
+          if nb_b == 27 then
+            j = j + 2
+          elseif nb_b == 92 then
+            j = j + 2
+            closed = true
+            break
+          else
+            ok_dcs = false
+            break
+          end
+        else
+          j = j + 1
+        end
+      end
+      if not closed or not ok_dcs then ok_dcs = false; break end
+      local dcs_len = j - pos
+      if dcs_len > max_dcs then max_dcs = dcs_len end
+      n_dcs = n_dcs + 1
+      pos = j
+    end
+    chk("M36.4 math_upload_slot with 1.1 MB b64 in tmux splits into per-chunk DCS envelopes < 8192 bytes",
+      big_id ~= nil and ok_dcs and bare_bytes == 0 and n_dcs > 250 and max_dcs < 8192,
+      vim.inspect({ big_id, ok_dcs, bare_bytes, n_dcs, max_dcs }))
+
+    -- notermguicolors (including ui.rgb = true lag case) disables math, warns in health._math, and recovers on OptionSet
+    local H = require("jupynvim.health")
+    local function run_health_math()
+      local out = {}
+      local function rec(k) return function(m) out[#out + 1] = k .. " " .. tostring(m) end end
+      H._math({ start = rec("START"), ok = rec("OK"), info = rec("INFO"), warn = rec("WARN"), error = rec("ERROR") })
+      return table.concat(out, "\n")
+    end
+    fake_rgb = true
+    vim.o.termguicolors = false
+    vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+    local st_off = MI.status()
+    local h_kitty = run_health_math()
+    chk("M36.5 notermguicolors (with ui.rgb still true) disables math, names termguicolors in status, and warns in health._math",
+      MI.begin(nb_math) == nil and (st_off.why or ""):find("termguicolors", 1, true) ~= nil
+        and h_kitty:find("WARN math images need 'termguicolors' on", 1, true) ~= nil,
+      vim.inspect({ st_off.why, h_kitty }))
+
+    -- health._math skips termguicolors warning on auto + other terminal
+    Image._set_client_names({ "WezTerm 20240203" })
+    local h_other = run_health_math()
+    chk("M36.6 health._math skips termguicolors warning on auto + other terminal",
+      h_other:find("WARN math images need 'termguicolors'", 1, true) == nil
+        and h_other:find("the terminal is not kitty or Ghostty", 1, true) ~= nil,
+      h_other)
+
+    -- OptionSet termguicolors=true restores math placeholders
+    Image._set_client_names({ "kitty (xterm-kitty)" })
+    local r_rec0 = refreshed_buf[nb_math.buf] or 0
+    vim.o.termguicolors = true
+    vim.api.nvim_exec_autocmds("OptionSet", { pattern = "termguicolors" })
+    chk("M36.7 OptionSet termguicolors=true refreshes and restores math placeholders",
+      (refreshed_buf[nb_math.buf] or 0) > r_rec0 and MI.begin(nb_math) ~= nil,
+      vim.inspect({ (refreshed_buf[nb_math.buf] or 0) - r_rec0, MI.status().why }))
+
+    -- health._math in tmux distinguishes passthrough off, started-unnamed, and unasked
+    R.client_names = nil
+    R.tmux.summary = function() return { started = false, passthrough = "" } end
+    local h_unasked = run_health_math()
+    R.tmux.summary = function() return { started = true, passthrough = "on" } end
+    local h_unnamed = run_health_math()
+    R.tmux.summary = function() return { started = true, passthrough = "off" } end
+    local h_passoff = run_health_math()
+    chk("M36.8 health._math distinguishes unasked, started-unnamed, and allow-passthrough off",
+      h_unasked:find("has not been asked for its client terminal yet", 1, true) ~= nil
+        and h_unnamed:find("has not named a client terminal yet", 1, true) ~= nil
+        and h_passoff:find("has allow-passthrough off", 1, true) ~= nil,
+      vim.inspect({ h_unasked, h_unnamed, h_passoff }))
+  end, debug.traceback)
+  for k, v in pairs(saved_env) do vim.env[k] = v end
+  vim.api.nvim_list_uis = saved_list_uis
+  Image._ui_changed()
+  vim.api.nvim_ui_send = saved_ui_send
+  vim.o.termguicolors = saved_tgc
+  package.loaded["jupynvim.native"] = saved_nat
+  Image._in_tmux = saved_st.in_tmux
+  Image.tmux_start = saved_st.tmux_start
+  R.tmux_start = saved_st.r_tmux_start
+  R.client_names, R.graphics, R.why, R.tmux_pass = saved_st.client_names, saved_st.graphics, saved_st.why, saved_st.tmux_pass
+  R.tmux_started = saved_st.tmux_started
+  Image._tgc_was_set, R.tgc_settled, R.tgc_block = saved_st.tgc_was_set, saved_st.tgc_settled, saved_st.tgc_block
+  R.rgb_told, R.math.wanted_rgb = saved_st.rgb_told, saved_st.wanted_rgb
+  if R.tmux and saved_st.tmux_state then R.tmux.state = saved_st.tmux_state end
+  if R.tmux and saved_st.tmux_summary then R.tmux.summary = saved_st.tmux_summary end
+  Image.clear_all()
+  MI.setup({ renderer = "auto" })
+  chk("M36 ran to the end", ok, tostring(err))
+end)
+
 -- ── C. setup() ──────────────────────────────────────────────────────────
 section("C. setup validation", function()
   local function one(opts, field, default, name)

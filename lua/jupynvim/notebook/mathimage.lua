@@ -446,17 +446,62 @@ function M._terminal_ok(Img)
   return (type(Img.graphics) == "function" and Img.graphics() == true) or Img.identity() == "kitty"
 end
 
+-- Cheap check for whether any non-edited markdown cell may hold a display-math
+-- block, so code-only notebooks never start tmux discovery or emit RGB notices.
+local function may_have_display_math(nb, edit_idx)
+  if type(nb) ~= "table" or type(nb.cells) ~= "table" then return false end
+  for i, cell in ipairs(nb.cells) do
+    if i ~= edit_idx and type(cell) == "table" and cell.cell_type == "markdown" then
+      if type(cell.blocks) == "table" and #cell.blocks > 0 then return true end
+      local src = cell.source
+      if type(src) == "string" and src ~= "" then
+        if src:find("$$", 1, true) or src:find("\\[", 1, true) or src:find("\\begin{", 1, true) then
+          return true
+        end
+        if src:find("```", 1, true) or src:find("~~~", 1, true) then
+          local s = "\n" .. src .. "\n"
+          if s:find("\n[ \t]*```+[ \t]*[Mm][Aa][Tt][Hh][ \t\r]*\n")
+              or s:find("\n[ \t]*~~~+[ \t]*[Mm][Aa][Tt][Hh][ \t\r]*\n") then
+            return true
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
 -- Why images are off for a render, or nil. ask: start opening the library
 -- when nobody has asked yet, or when it was off and the loader's state has
 -- changed since (an install found it, say) (begin); status() never does.
-local function inactive(ask)
+local function inactive(ask, nb, edit_idx)
   if S.cfg.renderer == "text" then return 'math.renderer is "text"' end
   local okc, cfg = pcall(function() return require("jupynvim").config end)
   local ir = okc and type(cfg) == "table" and cfg.image_renderer or nil
   if ir ~= "placeholder" then return 'image_renderer is not "placeholder"' end
+  if S.cfg.renderer == "auto" and vim.api.nvim_ui_send == nil then
+    return "Neovim 0.11 (math.renderer = \"image\" turns images on)"
+  end
+  local has_math
+  local function check_math()
+    if has_math == nil then has_math = ask and may_have_display_math(nb, edit_idx) or false end
+    return has_math
+  end
+  if ask and Image._in_tmux and type(Image.tmux_start) == "function"
+      and type(Image.identity) == "function" and Image.identity() == "unknown" and check_math() then
+    pcall(Image.tmux_start)
+  end
+  if type(Image._no_rgb) == "function" and Image._no_rgb() then
+    if S.cfg.renderer == "auto" and type(Image.identity) == "function" and Image.identity() == "other" then
+      return "the terminal is not kitty or Ghostty"
+    end
+    if check_math() and type(Image._note_math_no_rgb) == "function" then
+      pcall(Image._note_math_no_rgb)
+    end
+    return "'termguicolors' is off (Unicode placeholders need 24-bit RGB)"
+  end
   if S.cfg.renderer == "auto" then
     if not M._terminal_ok(Image) then return "the terminal is not kitty or Ghostty" end
-    if vim.api.nvim_ui_send == nil then return "Neovim 0.11 (math.renderer = \"image\" turns images on)" end
   end
   if S.lib == "off" and ask and loader_state() ~= S.lib_state then S.lib = "unasked" end
   if S.lib == "unasked" then
@@ -1299,7 +1344,7 @@ function M.begin(nb, win, edit_idx)
   S.starved[nb.buf] = nil                              -- this render asks for what it can
   forget_gone(nb.buf)
   watchdog(nb.buf)
-  local why = inactive(true)
+  local why = inactive(true, nb, edit_idx)
   if not why and S.cell == nil then
     M.refresh_cell_px()
     if S.cell == nil then why = "no cell size" end

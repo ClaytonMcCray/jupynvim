@@ -165,6 +165,67 @@ pub fn encode_delete_visible() -> Vec<u8> {
     b"\x1b_Ga=d,d=a,q=2\x1b\\".to_vec()
 }
 
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn wrap_dcs_one(out: &mut Vec<u8>, seg: &[u8]) {
+    out.extend_from_slice(b"\x1bPtmux;");
+    for &b in seg {
+        out.push(b);
+        if b == 0x1b {
+            out.push(0x1b);
+        }
+    }
+    out.extend_from_slice(b"\x1b\\");
+}
+
+/// Wraps terminal bytes in tmux DCS passthrough (`ESC P tmux ; ... ESC \`).
+///
+/// Payloads with 0 or 1 Kitty graphics APCs (including atomic cursor
+/// save/move/place/restore writes like `encode_place_at_screen`) stay in a
+/// single DCS envelope. Multi-APC transmissions (such as chunked `a=t`
+/// uploads) wrap each APC in its own DCS envelope so no single DCS exceeds
+/// tmux's 1 MiB `TMUX_INPUT_BUF_LIMIT`.
+pub fn tmux_wrap_chunks(bytes: &[u8]) -> Vec<u8> {
+    const APC_START: &[u8] = b"\x1b_G";
+    const ST: &[u8] = b"\x1b\\";
+
+    let first = find_subslice(bytes, APC_START);
+    let multi = match first {
+        Some(p1) => find_subslice(&bytes[p1 + APC_START.len()..], APC_START).is_some(),
+        None => false,
+    };
+    if !multi {
+        let mut out = Vec::with_capacity(bytes.len() + 16);
+        wrap_dcs_one(&mut out, bytes);
+        return out;
+    }
+
+    let mut out = Vec::with_capacity(bytes.len() + (bytes.len() / CHUNK + 4) * 16);
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(rel_a) = find_subslice(&bytes[pos..], APC_START) else {
+            wrap_dcs_one(&mut out, &bytes[pos..]);
+            break;
+        };
+        let a = pos + rel_a;
+        if a > pos {
+            wrap_dcs_one(&mut out, &bytes[pos..a]);
+            pos = a;
+        }
+        let body_start = pos + APC_START.len();
+        let Some(rel_st) = find_subslice(&bytes[body_start..], ST) else {
+            wrap_dcs_one(&mut out, &bytes[pos..]);
+            break;
+        };
+        let end = body_start + rel_st + ST.len();
+        wrap_dcs_one(&mut out, &bytes[pos..end]);
+        pos = end;
+    }
+    out
+}
+
 // --- Local TTY writer ---
 
 #[derive(Clone)]
@@ -207,18 +268,9 @@ impl LocalTty {
         if inner.in_tmux {
             // tmux's `allow-passthrough on` only forwards escapes wrapped as
             // `ESC P tmux ; <body with internal ESCs doubled> ESC \`.
-            // Without this wrap, tmux drops raw kitty graphics escapes; the
-            // placeholder still appears (it goes through nvim's redraw path,
-            // not /dev/tty) so the cell allocates space but no image lands.
-            let mut wrapped = Vec::with_capacity(bytes.len() * 2 + 16);
-            wrapped.extend_from_slice(b"\x1bPtmux;");
-            for &b in bytes {
-                wrapped.push(b);
-                if b == 0x1b {
-                    wrapped.push(0x1b);
-                }
-            }
-            wrapped.extend_from_slice(b"\x1b\\");
+            // Multi-chunk transmissions are wrapped per APC so no single DCS
+            // exceeds tmux's 1 MiB input buffer limit.
+            let wrapped = tmux_wrap_chunks(bytes);
             f.write_all(&wrapped).map_err(|e| anyhow!("tty write: {e}"))?;
         } else {
             f.write_all(bytes).map_err(|e| anyhow!("tty write: {e}"))?;
@@ -355,5 +407,107 @@ mod tests {
     #[test]
     fn delete_visible_uses_lowercase_a() {
         assert_eq!(s(encode_delete_visible()), "\x1b_Ga=d,d=a,q=2\x1b\\");
+    }
+
+    /// Parses back-to-back `\x1bPtmux;...\x1b\\` DCS envelopes, returning
+    /// `(raw_dcs_len, unwrapped_inner)` for each envelope.
+    fn parse_tmux_dcs(mut data: &[u8]) -> Vec<(usize, Vec<u8>)> {
+        let mut envs = Vec::new();
+        while !data.is_empty() {
+            assert!(
+                data.starts_with(b"\x1bPtmux;"),
+                "expected tmux DCS prefix, got {:?}",
+                &data[..data.len().min(16)]
+            );
+            let mut i = 7;
+            let mut inner = Vec::new();
+            let mut closed = false;
+            while i < data.len() {
+                if data[i] == 0x1b {
+                    assert!(i + 1 < data.len(), "truncated ESC inside DCS");
+                    if data[i + 1] == 0x1b {
+                        inner.push(0x1b);
+                        i += 2;
+                    } else if data[i + 1] == b'\\' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    } else {
+                        panic!("unescaped ESC followed by 0x{:02x} inside DCS", data[i + 1]);
+                    }
+                } else {
+                    inner.push(data[i]);
+                    i += 1;
+                }
+            }
+            assert!(closed, "unclosed tmux DCS");
+            envs.push((i, inner));
+            data = &data[i..];
+        }
+        envs
+    }
+
+    #[test]
+    fn tmux_wrap_chunks_large_transmit_virtual_bounds_every_dcs() {
+        let raw_png = vec![0u8; 900_000];
+        let payload = encode_transmit_virtual(19, &raw_png, 96, 32);
+        let expected_chunks = (base64::engine::general_purpose::STANDARD.encode(&raw_png).len() + CHUNK - 1) / CHUNK;
+
+        let (tty, path) = file_tty("large-virtual", true);
+        tty.write(&payload).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let envs = parse_tmux_dcs(&written);
+        assert_eq!(envs.len(), expected_chunks + 1, "one DCS per transmit chunk plus placement");
+        let mut reconstructed = Vec::with_capacity(payload.len());
+        for (wire_len, inner) in envs {
+            assert!(wire_len < 8192, "DCS envelope {} bytes exceeds 8192 limit", wire_len);
+            reconstructed.extend_from_slice(&inner);
+        }
+        assert_eq!(reconstructed, payload);
+    }
+
+    #[test]
+    fn tmux_wrap_chunks_place_virtual_and_place_at_screen() {
+        let pv = encode_place_virtual(7, 48, 16);
+        let pv_envs = parse_tmux_dcs(&tmux_wrap_chunks(&pv));
+        assert_eq!(pv_envs.len(), 2, "encode_place_virtual has 2 APCs -> 2 DCS envelopes");
+        let pv_roundtrip: Vec<u8> = pv_envs.into_iter().flat_map(|(_, b)| b).collect();
+        assert_eq!(pv_roundtrip, pv);
+
+        let ps = encode_place_at_screen(3, 99, 56, 14, 10, 1);
+        let ps_envs = parse_tmux_dcs(&tmux_wrap_chunks(&ps));
+        assert_eq!(ps_envs.len(), 1, "encode_place_at_screen stays 1 atomic DCS envelope");
+        assert_eq!(ps_envs[0].1, ps);
+    }
+
+    #[test]
+    fn tmux_wrap_chunks_edge_cases() {
+        // Multi-APC with trailing CSI suffix -> 3 DCS envelopes
+        let trailing = b"\x1b_Ga=t;AA\x1b\\\x1b_Gm=0;BB\x1b\\\x1b[u";
+        let t_envs = parse_tmux_dcs(&tmux_wrap_chunks(trailing));
+        assert_eq!(t_envs.len(), 3);
+        let t_rt: Vec<u8> = t_envs.into_iter().flat_map(|(_, b)| b).collect();
+        assert_eq!(t_rt, trailing);
+
+        // Prefix + multi-APC -> 3 DCS envelopes
+        let prefixed = b"\x1b[s\x1b_Ga=t;AA\x1b\\\x1b_Gm=0;BB\x1b\\";
+        let p_envs = parse_tmux_dcs(&tmux_wrap_chunks(prefixed));
+        assert_eq!(p_envs.len(), 3);
+        let p_rt: Vec<u8> = p_envs.into_iter().flat_map(|(_, b)| b).collect();
+        assert_eq!(p_rt, prefixed);
+
+        // Empty slice -> 1 empty DCS envelope
+        let empty_envs = parse_tmux_dcs(&tmux_wrap_chunks(b""));
+        assert_eq!(empty_envs.len(), 1);
+        assert!(empty_envs[0].1.is_empty());
+
+        // Unterminated second APC -> 2 DCS envelopes, exact round-trip
+        let unterm = b"\x1b_Ga=t;AA\x1b\\\x1b_Gm=0;BB";
+        let u_envs = parse_tmux_dcs(&tmux_wrap_chunks(unterm));
+        assert_eq!(u_envs.len(), 2);
+        let u_rt: Vec<u8> = u_envs.into_iter().flat_map(|(_, b)| b).collect();
+        assert_eq!(u_rt, unterm);
     }
 }

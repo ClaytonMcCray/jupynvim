@@ -527,7 +527,7 @@ M._resolve_tty = resolve_tty
 -- writes (core/src/kitty.rs); per-frame GIF animation goes through THIS Lua
 -- function, so it needs the same treatment or static images render but gifs
 -- don't animate inside tmux.
-local IN_TMUX = (vim.env.TMUX ~= nil and vim.env.TMUX ~= "")
+M._in_tmux = (vim.env.TMUX ~= nil and vim.env.TMUX ~= "")
   and not (vim.env.JUPYNVIM_DISABLE_TMUX_PASSTHROUGH ~= nil
            and vim.env.JUPYNVIM_DISABLE_TMUX_PASSTHROUGH ~= "")
 
@@ -594,6 +594,7 @@ local function terminal_ui()
   if not ok then return false end
   local via_stderr = not vim.api.nvim_ui_send
   ui_tty_cache = false
+  M._uis_cache = uis
   for _, ui in ipairs(uis) do
     if ui.stdout_tty then
       ui_tty_cache = true
@@ -876,6 +877,39 @@ local R = { up = {
   after = {}, dangling = {}, gone = {}, fast_ms = 100, slow_ms = 200,
 } }
 
+-- Wraps a multi-APC Kitty graphics payload one APC per tmux DCS passthrough
+-- envelope so no single DCS exceeds tmux's 1 MiB input buffer limit. Payloads
+-- with 0 or 1 APC (including atomic cursor save/move/place/restore writes)
+-- stay in one DCS via tmux_wrap.
+function R.tmux_wrap_chunks(s)
+  local p1 = s:find("\27_G", 1, true)
+  if not p1 or not s:find("\27_G", p1 + 3, true) then return tmux_wrap(s) end
+  local out, pos, n = {}, 1, #s
+  while pos <= n do
+    local a = s:find("\27_G", pos, true)
+    if not a then
+      out[#out + 1] = tmux_wrap(s:sub(pos))
+      break
+    end
+    if a > pos then
+      out[#out + 1] = tmux_wrap(s:sub(pos, a - 1))
+      pos = a
+    end
+    local _, b = s:find("\27\\", pos + 3, true)
+    if not b then
+      out[#out + 1] = tmux_wrap(s:sub(pos))
+      break
+    end
+    if s:find("\27", pos + 3, true) == b - 1 then
+      out[#out + 1] = "\27Ptmux;\27\27" .. s:sub(pos + 1, b - 2) .. "\27\27\\\27\\"
+    else
+      out[#out + 1] = tmux_wrap(s:sub(pos, b))
+    end
+    pos = b + 1
+  end
+  return table.concat(out)
+end
+
 -- A write made from a fast event (a luv callback) waits for the main loop,
 -- which nvim_ui_send and nvim_list_uis need, and so does every write after
 -- it until that queue has been written: the order is kept.
@@ -941,7 +975,7 @@ local function tty_write(s, method, args)
     end
   end
   -- counted as written, after the wrap for tmux (as the nvim_ui_send line)
-  if IN_TMUX and not (args and args.prewrapped) then s = tmux_wrap(s) end
+  if M._in_tmux and not (args and args.prewrapped) then s = R.tmux_wrap_chunks(s) end
   M._tty_n = (M._tty_n or 0) + 1
   M._tty_bytes = (M._tty_bytes or 0) + #s
   local uv = vim.uv
@@ -1505,9 +1539,8 @@ end
 -- the lost limit (known issue C (5)).
 -- `str` is the version as tmux prints it: "3.1c" (display-message) or
 -- "tmux 3.1c" (-V), "next-3.4", "master".
--- Inside tmux is what the passthrough rule above says: TMUX set, and not
--- switched off for a TMUX that was inherited from outside a multiplexer.
-M._in_tmux = IN_TMUX
+-- M._in_tmux is set above by the passthrough rule: TMUX set, and not switched
+-- off for a TMUX that was inherited from outside a multiplexer.
 M._tmux_server_version_cmd = { "tmux", "display-message", "-p", "#{version}" }
 M._tmux_version_cmd = { "tmux", "-V" }
 function M._tmux_version(str)
@@ -2979,16 +3012,17 @@ R.TMUX_OFF_FORMS = {
 -- installs it there), which shows the line or the first form that fits the message line (never a hit-enter prompt) and
 -- keeps the whole line in :messages and the log; with no such notice, or one that fails: one vim.notify of the
 -- shortest form, cut to the message line
-function R.say_tmux_off()
+function R.say_warn(msg, forms)
   local J = package.loaded["jupynvim"]
   if type(J) == "table" and type(J._notice) == "function"
-      and pcall(J._notice, vim.log.levels.WARN, R.TMUX_OFF_MSG, R.TMUX_OFF_FORMS, R.TMUX_OFF_MSG) then
+      and pcall(J._notice, vim.log.levels.WARN, msg, forms, msg) then
     return
   end
-  local last = R.TMUX_OFF_FORMS[#R.TMUX_OFF_FORMS]
-  local okn, line = pcall(function() return require("jupynvim.native")._one_line(R.TMUX_OFF_MSG, last) end)
+  local last = forms[#forms]
+  local okn, line = pcall(function() return require("jupynvim.native")._one_line(msg, last) end)
   vim.notify(okn and type(line) == "string" and line or last, vim.log.levels.WARN)
 end
+function R.say_tmux_off() R.say_warn(R.TMUX_OFF_MSG, R.TMUX_OFF_FORMS) end
 -- allow-passthrough is off: nothing reaches the terminal, whatever it is
 function R.pass_off() return M._in_tmux and R.tmux_pass == "off" end
 -- Does the terminal's answer to a request wrapped for it come to this pane (families.md F10)? Outside tmux it does. Inside,
@@ -3015,6 +3049,7 @@ function R.tmux_start()
   R.tmux_started = true
   R.tmux.start()
 end
+function M.tmux_start() R.tmux_start() end
 
 function M.medium() return medium end
 
@@ -3054,8 +3089,9 @@ function M.identity() return R.identity() end
 
 -- The terminals of the clients that show the pane (inside tmux; a list of the names tmux gives them, or nil).
 function M._set_client_names(names)
+  local before = M.supported()
   R.client_names = names
-  R.identity_changed()
+  R.identity_changed(before)
 end
 
 -- The renderer the user asked for, "placeholder" by default (the old name of text is mapped here too).
@@ -3078,7 +3114,7 @@ end
 -- terminal that is Ghostty or kitty true unless a question is still to come.
 function M.graphics()
   if R.configured() == "text" then return false end
-  if R.pass_off() then return false end
+  if R.pass_off() or R.placeholder_no_rgb() then return false end
   if R.graphics ~= nil then return R.graphics end
   local id = R.identity()
   if id == "other" then return false end
@@ -3090,9 +3126,11 @@ end
 function M.why()
   if R.configured() == "text" then return "image_renderer is text" end
   if R.pass_off() then return R.TMUX_OFF_WHY end
-  if R.graphics ~= nil and R.why then return R.why end
+  if R.graphics == false and R.why then return R.why end
   local id, w = R.identity()
   if id == "other" then return "the terminal is not Ghostty or kitty (" .. w .. "): text mode" end
+  if R.placeholder_no_rgb() then return R.NO_RGB_WHY end
+  if R.graphics ~= nil and R.why then return R.why end
   local g = M.graphics()
   if g == nil then return "asking the terminal (" .. w .. ")" end
   if g then return "the terminal is Ghostty or kitty (" .. w .. "); no question was asked" end
@@ -3115,6 +3153,168 @@ function PR.cancel()
   local p = probe
   probe = nil
   if p then PR.drop(p) end
+end
+
+-- 24-bit RGB ('termguicolors') requirement for Kitty Unicode placeholders:
+-- placeholders encode 24-bit image IDs in truecolor foreground sequences, so
+-- when 'termguicolors' is off in a real TUI they would render as blank cells.
+-- Neovim's defaults enable 'termguicolors' asynchronously after startup via
+-- XTGETTCAP/TermResponse (up to ~1000 ms), so when the option was not set
+-- explicitly we wait M._tgc_wait_ms after VimEnter before falling back to
+-- cterm half-block text mode and notifying once.
+M._tgc_wait_ms = 1100
+M._tgc_was_set = nil
+R.NO_RGB_WHY = "'termguicolors' is off (Unicode placeholders need 24-bit RGB): text mode"
+R.NO_RGB_MSG = 'jupynvim: termguicolors is off, so Kitty/Ghostty image placeholders cannot encode 24-bit IDs and images show as text. Run :set termguicolors (in tmux, add set -as terminal-features ",*:RGB" to tmux.conf)'
+R.NO_RGB_FORMS = {
+  "jupynvim: images show as text while 'termguicolors' is off: run :set termguicolors (in tmux, enable RGB in terminal-features)",
+  "jupynvim: images show as text while 'termguicolors' is off",
+  "jupynvim: images as text until :set termguicolors",
+}
+
+function R.say_no_rgb() R.say_warn(R.NO_RGB_MSG, R.NO_RGB_FORMS) end
+
+function R.stop_tgc_timer()
+  local t = R.tgc_timer
+  R.tgc_timer = nil
+  if t then pcall(t.stop, t); pcall(t.close, t) end
+  local au = R.tgc_vimenter
+  R.tgc_vimenter = nil
+  if au then pcall(vim.api.nvim_del_autocmd, au) end
+end
+
+function R.tgc_was_set()
+  if M._tgc_was_set ~= nil then return M._tgc_was_set == true end
+  local ok, info = pcall(vim.api.nvim_get_option_info2, "termguicolors", {})
+  return ok and type(info) == "table" and info.was_set == true
+end
+
+function R.raw_no_rgb()
+  if vim.o.termguicolors then return false end
+  if M._uis_cache == nil then terminal_ui() end
+  return R.term.tui_no_rgb(vim.o.termguicolors, M._uis_cache)
+end
+
+function R.arm_tgc_settle()
+  if R.tgc_settled or R.tgc_timer then return end
+  if not R.tgc_entered and vim.v.vim_did_enter ~= 1 then
+    if R.tgc_vimenter then return end
+    R.tgc_vimenter = vim.api.nvim_create_autocmd("VimEnter", {
+      group = "jupynvim_image_ui",
+      once = true,
+      callback = function()
+        R.tgc_vimenter = nil
+        R.tgc_entered = true
+        ui_tty_cache = nil
+        M._uis_cache = nil
+        if not R.raw_no_rgb() then
+          R.tgc_settled = true
+          return
+        end
+        R.arm_tgc_settle()
+      end,
+    })
+    return
+  end
+  local t = vim.uv.new_timer()
+  if not t then
+    R.tgc_settled = true
+    return
+  end
+  R.tgc_timer = t
+  t:start(math.max(1, tonumber(M._tgc_wait_ms) or 1100), 0, vim.schedule_wrap(function()
+    if R.tgc_timer ~= t then
+      pcall(t.stop, t); pcall(t.close, t)
+      return
+    end
+    R.stop_tgc_timer()
+    R.tgc_settled = true
+    R.on_tgc_changed()
+  end))
+end
+
+function R.no_rgb()
+  if vim.in_fast_event() then return R.no_rgb_last == true end
+  if not R.raw_no_rgb() then
+    R.no_rgb_last = false
+    return false
+  end
+  if not R.tgc_settled then
+    if R.tgc_was_set() then
+      R.tgc_settled = true
+    else
+      R.arm_tgc_settle()
+      R.no_rgb_last = false
+      return false
+    end
+  end
+  R.no_rgb_last = true
+  return true
+end
+
+function R.placeholder_no_rgb()
+  if R.tgc_pin ~= nil then return R.tgc_pin end
+  local b = R.configured() == "placeholder" and R.no_rgb()
+  R.tgc_block = b
+  return b
+end
+function M._no_rgb() return R.placeholder_no_rgb() end
+function M._note_math_no_rgb()
+  R.math.wanted_rgb = true
+  R.maybe_say_no_rgb()
+end
+
+function R.maybe_say_no_rgb()
+  if R.rgb_told or R.pass_off() or not R.placeholder_no_rgb() then return end
+  local tst = M._in_tmux and type(R.tmux) == "table" and R.tmux.state or nil
+  if tst then
+    if tst.passthrough == "off" then return end
+    if R.tmux_started and not tst.known and not R.tmux.ready() then
+      if not R.tgc_tmux_wait then
+        R.tgc_tmux_wait = true
+        R.tmux.when_ready(function()
+          R.tgc_tmux_wait = nil
+          R.maybe_say_no_rgb()
+        end)
+      end
+      return
+    end
+  end
+  if next(R.entries) == nil and next(R.math.slots) == nil and not R.math.wanted_rgb then return end
+  if R.graphics ~= true and (R.identity()) ~= "kitty" then return end
+  R.rgb_told = true
+  R.say_no_rgb()
+end
+
+function R.on_tgc_changed()
+  local prev_block = R.tgc_block == true
+  R.tgc_pin = prev_block
+  local prev_sup, prev_gfx = M.supported(), M.graphics()
+  R.tgc_pin = nil
+  local now_block = R.placeholder_no_rgb()
+  local now_sup, now_gfx = M.supported(), M.graphics()
+  if now_block and probe then PR.cancel() end
+  if prev_sup ~= now_sup then
+    M._refresh_all()
+  elseif prev_block ~= now_block then
+    R.math_refresh()
+  end
+  if prev_sup ~= now_sup or prev_block ~= now_block then
+    if not now_block and lua_encodes() and (next(R.entries) ~= nil or R.ask_owed) then
+      pcall(M.probe_medium)
+    end
+    if next(R.entries) ~= nil or R.math.held then
+      M._sync_soon()
+    end
+  end
+  if prev_gfx ~= now_gfx and type(now_gfx) == "boolean" and not M._leaving
+      and (R.graphics ~= nil or next(R.entries) ~= nil or next(R.math.slots) ~= nil or R.math.wanted_rgb) then
+    pcall(vim.api.nvim_exec_autocmds, "User", {
+      pattern = "JupynvimGraphics", modeline = false,
+      data = { graphics = now_gfx, medium = now_gfx and medium or nil },
+    })
+  end
+  R.maybe_say_no_rgb()
 end
 
 function M.set_medium(m)
@@ -3179,7 +3379,7 @@ function PR.set(g, pick, why)
   M._sync_soon()
   if not changed then return end
   if M.supported() ~= before then M._refresh_all() else R.math_refresh() end
-  if not M._leaving then
+  if not M._leaving and M.graphics() == g then
     pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "JupynvimGraphics", modeline = false,
       data = { graphics = g, medium = medium } })
   end
@@ -3281,7 +3481,7 @@ function PR.provisional(g, m, why)
   M._sync_soon()
   if not changed then return end
   if M.supported() ~= before then M._refresh_all() else R.math_refresh() end
-  if not M._leaving then
+  if not M._leaving and M.graphics() == g then
     pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "JupynvimGraphics", modeline = false,
       data = { graphics = g, medium = medium } })
   end
@@ -3351,8 +3551,19 @@ function PR.expire(p)
   PR.apply(p)
 end
 
+-- True when any entry fell back to text mode earlier and the current renderer
+-- now draws graphics (e.g. no-lib mode after tmux names a kitty/Ghostty client).
+function R.needs_renderer_refresh()
+  if M.renderer() == "text" then return false end
+  for _, e in pairs(R.entries) do
+    if e.renderer == "text" and not (e.opts and e.opts.renderer) then return true end
+  end
+  return false
+end
+
 -- The terminal's name changed (an XTVERSION answer, a tmux client): the decision is made again.
-function R.identity_changed()
+function R.identity_changed(before)
+  if before == nil then before = M._supported_last end
   local id, why = R.identity()
   local p = probe or R.late
   if p then
@@ -3360,9 +3571,11 @@ function R.identity_changed()
     -- question lost on its way, PR.lost, and not a terminal without graphics)
     if p ~= probe and p.over and not p.heard and not p.lost and PR.lost(p) then
       p.lost = true
+      R.maybe_say_no_rgb()
       return
     end
     PR.apply(p)
+    R.maybe_say_no_rgb()
     return
   end
   if id == "other" then
@@ -3371,17 +3584,23 @@ function R.identity_changed()
   elseif R.graphics == false then
     -- text only because of a name that said another terminal (or, inside tmux with another pane focused, because no name
     -- said Ghostty or kitty yet) and nothing was asked: it is asked now, or a stand-in is taken again with the new name
-    local before = M.supported()
+    local prev = M.supported()
     R.graphics, R.why, R.provisional = nil, nil, nil
-    if M.supported() ~= before then M._refresh_all() else R.math_refresh() end
+    if M.supported() ~= prev or R.needs_renderer_refresh() then M._refresh_all() else R.math_refresh() end
     M._sync_soon()
   elseif R.graphics == nil and R.ask_owed then
     -- the decision was waiting for a name (PR.provisional_choice): taken now, by the next sync
     if id == "kitty" then R.math_refresh() end
     M._sync_soon()
   elseif id == "kitty" then
-    R.math_refresh()
+    if (before == false and M.supported()) or R.needs_renderer_refresh() then
+      M._refresh_all()
+      M._sync_soon()
+    else
+      R.math_refresh()
+    end
   end
+  R.maybe_say_no_rgb()
 end
 
 local function probe_tick()
@@ -3406,7 +3625,7 @@ function M.probe_medium()
   if probe or lib_mode() ~= "lib" then return end
   if not lua_encodes() then medium = "direct"; return end
   if writes_held() or not terminal_ui() then return end
-  if R.configured() == "text" or (R.graphics ~= nil and not R.provisional) then return end
+  if R.configured() == "text" or R.placeholder_no_rgb() or (R.graphics ~= nil and not R.provisional) then return end
   -- inside tmux its first answer comes first (the clients' terminals name it, the option allow-passthrough may say
   -- nothing gets through): asked once, one waiter for however many images want the medium meanwhile
   if M._in_tmux then
@@ -4173,6 +4392,7 @@ local function show_missing(e, mime)
   img.missing_text = MISSING:format((tostring(mime or "image")):gsub("^image/", ""))
   e.box = box
   attach(e, img)
+  if e.shown then unref(e.shown, e.key); e.shown = nil end
 end
 
 local function entry_off(e)
@@ -4203,6 +4423,7 @@ local function entry_off(e)
   local info = { w = w, h = h, format = 1, hash_text = ("%08x%s"):format(#b64, tostring(quick_hash(b64))), frames = 1 }
   local img = settle(e, info)
   img.b64 = img.b64 or b64
+  if img.state == "sized" and not (e.opts and e.opts.no_sync) then M._sync_soon() end
 end
 
 -- ── PROBE and the box ──
@@ -4324,6 +4545,7 @@ function M.request(key, src, opts)
      and meta_same and not e.waiting and e.mime == opts.mime and e.enc_name == opts.enc then
     if opts.view then e.view, e.group, e.cell = opts.view, opts.group, opts.cell end
     if opts.refresh then e.refresh = opts.refresh end
+    if not e.refused then R.maybe_say_no_rgb() end
     return e.box
   end
   if not e then
@@ -4348,21 +4570,25 @@ function M.request(key, src, opts)
   e.opts = opts
   e.waiting = nil
   e.cell_gen, e.scale_used, e.scheme, e.cell_w, e.cell_h = cl.gen, scale, scheme, cl.w, cl.h
-  if same_src and e.info and e.info.hash_text and not e.probing then
+  if same_src and lib_mode() ~= "off" and e.info and e.info.hash_text and not e.probing then
     -- only the size changed: the header is known (an automatic scale still
     -- to come is waited for: what shows stays until it is known)
     if scale_pending() then
       e.waiting = true
       SC.ask_once()
+      if not e.refused then R.maybe_say_no_rgb() end
       return e.box
     end
-    settle(e, e.info)
+    local img = settle(e, e.info)
+    if img.state == "sized" and not (e.opts and e.opts.no_sync) then M._sync_soon() end
+    if not e.refused then R.maybe_say_no_rgb() end
     return e.box
   end
   e.info = nil
   probe_entry(e)
   -- (until its header is read, a stand-in's box: the rows the image will have)
   if e.box == nil and hint and not e.failed and not e.refused then R.hint_box(e, hint) end
+  if not e.refused and not e.failed then R.maybe_say_no_rgb() end
   return e.box
 end
 
@@ -4429,6 +4655,7 @@ function M._request_lazy(key, src, opts)
     if opts.view then e.view, e.group, e.cell = opts.view, opts.group, opts.cell end
     if opts.refresh then e.refresh = opts.refresh end
     if opts.fetch then e.fetch = opts.fetch end
+    R.maybe_say_no_rgb()
     return e.box
   end
   if not e then
@@ -4462,11 +4689,13 @@ function M._request_lazy(key, src, opts)
     -- without the library (D15) only a PNG is shown, boxed from its header:
     -- any other type is the one row that says what is needed, from the start
     show_missing(e, e.mime)
+    R.maybe_say_no_rgb()
     return e.box
   end
   -- (the library and the scale are asked for now, so what is near the window is drawn at once when its bytes come)
   if lm == "wait" then when_library_ready() end
   e.box = R.box_of(e, src.w, src.h, cl, scale)
+  R.maybe_say_no_rgb()
   return e.box
 end
 
@@ -5907,8 +6136,10 @@ function M._forget_uploads(since)
 end
 
 -- a terminal UI attached (at start-up, or another terminal after a :detach):
--- its cell size and display, the medium it reads, and nothing of ours in it
-function M._ui_enter()
+-- its cell size and display, the medium it reads, and nothing of ours in it.
+-- from_ui is true only for an actual Neovim UIEnter (tmux client reattach and
+-- allow-passthrough changes do not cause Neovim's TUI to re-probe RGB).
+function M._ui_enter(from_ui)
   M._storage_learned = nil
   A.fq.cur = nil
   R.up.cut("enter", true)
@@ -5919,6 +6150,10 @@ function M._ui_enter()
   -- again, and until it answers the environment names it)
   local was = M.supported()
   M._xtversion, R.xt_named = nil, nil
+  if from_ui then
+    R.stop_tgc_timer()
+    if not vim.o.termguicolors and not R.tgc_was_set() then R.tgc_settled = nil end
+  end
   if M.read_cell() then M._refresh_all() end
   M.ask_scale(true)
   if medium ~= nil or probe then M.set_medium(nil) end
@@ -6035,8 +6270,8 @@ function R.math_upload_slot(key, b64, callback, opts)
     return
   end
   R.tmux_start()
-  if R.pass_off() then
-    R.math_clear_slot(key, false)
+  if R.pass_off() or (rd == "placeholder" and R.no_rgb()) then
+    R.math_clear_slot(key, not R.pass_off())
     callback(nil)
     return
   end
@@ -6148,7 +6383,7 @@ function M.ensure_transmitted(cell_id, src, callback, opts)
   local rd = opts.renderer
   if rd == "chafa" then rd = "text" end
   local box = M.request(cell_id, src, { mime = opts.mime, enc = opts.enc, meta = opts.meta, max_cols = opts.max_cols,
-    renderer = rd, view = opts.view, refresh = opts.refresh })
+    renderer = rd, view = opts.view, refresh = opts.refresh, no_sync = true })
   local e = R.entries[cell_id]
   if not e then callback(nil); return end
   -- (waiting for the library or the scale, or read on a worker: the
@@ -6368,7 +6603,7 @@ function M.clear_all()
   local math_keys = {}
   for k in pairs(R.math.slots) do math_keys[#math_keys + 1] = k end
   for _, k in ipairs(math_keys) do R.math_clear_slot(k, false) end
-  R.math.held = nil
+  R.math.held, R.math.wanted_rgb = nil, nil
   for _, img in pairs(R.imgs) do destroy_img(img, false) end
   for key in pairs(R.entries) do R.entries[key] = nil end
   for k, p in pairs(placements) do
@@ -6395,7 +6630,7 @@ function M.reset_renderer()
   local math_keys = {}
   for k in pairs(R.math.slots) do math_keys[#math_keys + 1] = k end
   for _, k in ipairs(math_keys) do R.math_clear_slot(k, true) end
-  R.math.held = nil
+  R.math.held, R.math.wanted_rgb = nil, nil
   for _, img in pairs(R.imgs) do destroy_img(img) end
   for key in pairs(R.entries) do R.entries[key] = nil end
   for k, p in pairs(placements) do
@@ -6435,7 +6670,7 @@ function M.supported()
   -- stands, and a terminal never looked at is taken to have graphics)
   if vim.in_fast_event() then return M._supported_last ~= false end
   local ok = R.graphics
-  if R.pass_off() then
+  if R.pass_off() or R.placeholder_no_rgb() then
     ok = false
   elseif ok == nil then
     local id = R.identity()
@@ -6521,6 +6756,7 @@ end
 -- (see frame_room).
 function M._ui_changed(ev, chan)
   ui_tty_cache = nil
+  M._uis_cache = nil
   R.up.cut(ev)
   local carry = marker_carry(ev, chan or (vim.v.event or {}).chan)
   acks_reset(ev == "tmux")
@@ -6540,7 +6776,7 @@ function M._ui_changed(ev, chan)
     end
     log.info("kitty: a terminal UI attached; escapes now encoded in Lua and written by tty_write")
   end
-  if ev == "enter" and tty then M._ui_enter() end
+  if ev == "enter" and tty then M._ui_enter(true) end
   if not (attached or resumed) then return end
   M.invalidate_placements()
   if resumed then replay_held() end
@@ -6642,6 +6878,7 @@ function R.tf_skip()
   if R.tmux_pass == "off" then return "allow-passthrough off: nothing passes" end
   if R.tmux_pass == "all" then return "allow-passthrough all: tmux passes the pane's writes while it redraws" end
   if R.configured() == "text" then return "image_renderer is text" end
+  if R.placeholder_no_rgb() then return "termguicolors is off: text mode" end
   if writes_held(true) or not terminal_ui() then return "no terminal shows the pane (its writes are held)" end
   local st = R.tmux.state or {}
   if st.known and #(st.clients or {}) == 0 then return "no client is attached (one that attaches is sent everything)" end
@@ -6835,9 +7072,12 @@ function M._tmux_pass(p, prev)
       R.tmux_told = true
       R.say_tmux_off()
     end
-  elseif prev == "off" then
-    M._ui_enter()
-    if M.supported() ~= before then M._refresh_all() else R.math_refresh() end
+  else
+    if prev == "off" then
+      M._ui_enter()
+      if M.supported() ~= before then M._refresh_all() else R.math_refresh() end
+    end
+    R.maybe_say_no_rgb()
   end
 end
 
@@ -6888,6 +7128,7 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
     pcall(M._sweep, true)
     pcall(PR.cancel)
     pcall(R.tf_stop)
+    pcall(R.stop_tgc_timer)
     drain_acks(true)
   end,
 })
@@ -6901,7 +7142,7 @@ vim.api.nvim_create_autocmd("VimResume", {
 vim.api.nvim_create_autocmd("ChanInfo", {
   group = aug,
   callback = function()
-    if not vim.api.nvim_ui_send then ui_tty_cache = nil; terminal_ui() end
+    if not vim.api.nvim_ui_send then ui_tty_cache = nil; M._uis_cache = nil; terminal_ui() end
   end,
 })
 -- the terminal's answers (see frame_room): a marker's (ESC P > | ..., not any
@@ -6921,6 +7162,7 @@ vim.api.nvim_create_autocmd("TermResponse", {
     if seq:find("^\27_G") then pcall(M._got_query_answer, seq); return end
     if seq:find("^\27P>|") then
       local was = M._xtversion
+      local before = M.supported()
       M._xtversion = seq:match("^\27P>|([^\27]*)") or M._xtversion
       do
         local k, nm = R.term.of_name(M._xtversion)
@@ -6931,7 +7173,7 @@ vim.api.nvim_create_autocmd("TermResponse", {
       -- with leftover pixels) finds it (G4-004)
       if M._xtversion ~= was and M.read_cell() then M._refresh_all() end
       -- (the terminal's name decides whether pictures are drawn: the question is decided again)
-      if M._xtversion ~= was then pcall(R.identity_changed) end
+      if M._xtversion ~= was then pcall(R.identity_changed, before) end
       got_mark()
       return
     end
@@ -6984,6 +7226,17 @@ vim.api.nvim_create_autocmd("FocusGained", {
 -- the colour scheme decides which side of a theme-aware SVG shows (D27)
 vim.api.nvim_create_autocmd({ "ColorScheme" }, { group = aug, callback = function() M._groups_again(); M._scheme_changed() end })
 vim.api.nvim_create_autocmd("OptionSet", { group = aug, pattern = "background", callback = function() M._scheme_changed() end })
+vim.api.nvim_create_autocmd("OptionSet", {
+  group = aug,
+  pattern = "termguicolors",
+  callback = function()
+    ui_tty_cache = nil
+    M._uis_cache = nil
+    R.stop_tgc_timer()
+    R.tgc_settled = true
+    R.on_tgc_changed()
+  end,
+})
 vim.api.nvim_create_autocmd("User", { group = aug, pattern = "JupynvimPalette", callback = function() M._scheme_changed() end })
 
 return M

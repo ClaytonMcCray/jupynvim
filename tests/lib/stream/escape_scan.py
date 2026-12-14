@@ -109,6 +109,8 @@ def scan(data):
                 i += 2
                 continue
             if wrapped and nxt == b"\x1b":
+                if data[i + 2:i + 4] == b"_G":
+                    kitty += 1
                 i += 2
                 continue
             if not nxt:  # the log ends here
@@ -142,7 +144,11 @@ SELF_TEST = [
      b"abc \x1b[38;2;59;66;97mtext\x1b[0m \x1b(B \x1b]11;?\x07 \x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ "
      b"\x1b_Ga=p,U=1,i=5,p=1,c=2,r=1,q=2\x1b\\ \x1bP+q544e\x1b\\ \x1b=\x1b> \x1b^pm\x1b\\", (), 1),
     ("the doubled ESCs inside a passthrough wrapper are not cuts",
-     b"\x1bPtmux;\x1b\x1b_Ga=t,f=100,i=7,q=2,m=0;QUFB\x1b\x1b\\\x1b\\after", (), None),
+     b"\x1bPtmux;\x1b\x1b_Ga=t,f=100,i=7,q=2,m=0;QUFB\x1b\x1b\\\x1b\\after", (), 1),
+    ("a wrapped APC that is not a graphics command is not counted as one",
+     b"\x1bPtmux;\x1b\x1b_x\x1b\x1b\\\x1b\\", (), 0),
+    ("multiple per-chunk passthrough wrappers count each wrapped graphics command",
+     b"\x1bPtmux;\x1b\x1b_Ga=t,m=1;AA\x1b\x1b\\\x1b\\\x1bPtmux;\x1b\x1b_Gm=0;BB\x1b\x1b\\\x1b\\", (), 2),
     ("UTF-8 text, box drawing and placeholder cells are not cuts",
      "─│╰ \U0010EEEE̅̍ é".encode("utf-8"), (), 0),
     ("a log that ends inside a sequence holds no cut", b"x\x1b_Ga=t,q=2;QUFB", (), 1),
@@ -163,7 +169,7 @@ SELF_TEST = [
      b"\xf4\x8f\x1b_Ga=p,i=1,q=2\x1b\\\xbb\xae", ("UTF8",), 1),
     ("a cut sequence whose cutter is cut too", b"\x1b[38;\x1b_Ga=t;QQ\x1b[0m", ("CSI", "APC"), 1),
     ("a passthrough wrapper cut by an ESC that is not doubled",
-     b"\x1bPtmux;\x1b\x1b_Ga=t;QQ\x1b[0m\x1b\\", ("DCS",), None),
+     b"\x1bPtmux;\x1b\x1b_Ga=t;QQ\x1b[0m\x1b\\", ("DCS",), 1),
     ("a placeholder cell split after its third byte",
      b"\xf4\x8e\xbb\x1b_Ga=p,i=1,q=2\x1b\\\xae", ("UTF8",), 1),
     ("an APC that is not a graphics command is not counted as one", b"\x1b_x\x1b\\", (), 0),
@@ -172,7 +178,7 @@ SELF_TEST = [
      b"\x1b_Ga=t;QQ\x07\x1b[0m", ("APC",), 1),
     ("a doubled ESC cuts a DCS that is not a passthrough wrapper", b"\x1bP+q\x1b\x1b[0m", ("DCS", "ESC"), 0),
     ("a passthrough wrapper does not make the next DCS one",
-     b"\x1bPtmux;\x1b\x1b_Ga=t;QQ\x1b\x1b\\\x1b\\\x1bP+q\x1b\x1b[0m", ("DCS", "ESC"), None),
+     b"\x1bPtmux;\x1b\x1b_Ga=t;QQ\x1b\x1b\\\x1b\\\x1bP+q\x1b\x1b[0m", ("DCS", "ESC"), 1),
     ("~ ends a CSI sequence (a function key)", b"\x1b[3~\x1b[0m", (), 0),
     ("0xC0 is no UTF-8 lead byte, so an ESC after it cuts nothing", b"\xc0\x1b[0m", (), 0),
     ("a UTF-8 lead byte followed by plain text is broken text, not a cut", b"\xe2X\x1b[0m", (), 0),

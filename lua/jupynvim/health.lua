@@ -3,6 +3,29 @@ local M = {}
 
 local WITHOUT = "; the editor works without it, with PNG images only"
 
+local TGC_ADVICE = {
+  "Run :set termguicolors (or add vim.opt.termguicolors = true to your Neovim config)",
+  'In tmux, add set -as terminal-features ",xterm-kitty:RGB" (or ",xterm-ghostty:RGB") to your tmux.conf',
+}
+
+local function tui_no_rgb()
+  local ok, uis = pcall(vim.api.nvim_list_uis)
+  return require("jupynvim.notebook.image_term").tui_no_rgb(vim.o.termguicolors, ok and uis or nil)
+end
+
+-- True when the terminal is already known not to be kitty or Ghostty, without
+-- loading image.lua if no notebook has loaded it yet.
+local function known_other_terminal(Image)
+  if type(Image) == "table" and type(Image.identity) == "function" then
+    local ok, id = pcall(Image.identity)
+    if ok then return id == "other" end
+  end
+  local tmux = vim.env.TMUX
+  local dis = vim.env.JUPYNVIM_DISABLE_TMUX_PASSTHROUGH
+  if tmux ~= nil and tmux ~= "" and (dis == nil or dis == "") then return false end
+  return (require("jupynvim.notebook.image_term").of_env(os.getenv)) == "other"
+end
+
 -- The in-process library. Checking it loads it, as its first use would,
 -- with the first open away from this Neovim first (macOS): this is what the
 -- loader's notice says to run, often in a fresh session, so a library that
@@ -153,13 +176,40 @@ function M._math(h)
       tostring(jc.image_renderer)))
     said = true
   end
+  local oki, Image = false, package.loaded["jupynvim.notebook.image"]
   if renderer == "auto" then
-    local oki, Image = pcall(require, "jupynvim.notebook.image")
+    oki, Image = pcall(require, "jupynvim.notebook.image")
+  elseif type(Image) == "table" then
+    oki = true
+  end
+  local no_rgb = tui_no_rgb()
+  local warn_no_rgb = jc.image_renderer == "placeholder" and no_rgb
+    and not (renderer == "auto" and known_other_terminal(oki and Image or nil))
+  if warn_no_rgb then
+    h.warn("math images need 'termguicolors' on (Unicode placeholders encode 24-bit image IDs in RGB colors); display math shows as text",
+      TGC_ADVICE)
+    said = true
+  end
+  if renderer == "auto" then
     local term_ok = oki and ((type(MI._terminal_ok) == "function" and MI._terminal_ok(Image))
       or (type(MI._terminal_ok) ~= "function" and type(Image.supported) == "function" and Image.supported()))
-    if oki and not term_ok then
-      h.info("the terminal is not kitty or Ghostty, so math.renderer = \"auto\" shows math as text"
-        .. " (\"image\" skips this check)")
+    if oki and not term_ok and not warn_no_rgb then
+      local tm = type(Image.stats) == "function" and (Image.stats() or {}).tmux or nil
+      local pass_off = (type(tm) == "table" and tm.passthrough == "off")
+        or (type(Image.why) == "function" and tostring(Image.why()):find("allow-passthrough is off", 1, true) ~= nil)
+      local id = type(Image.identity) == "function" and (Image.identity()) or nil
+      if Image._in_tmux and pass_off then
+        h.info("tmux has allow-passthrough off, so math.renderer = \"auto\" shows math as text")
+      elseif Image._in_tmux and not pass_off and id == "unknown" then
+        if type(tm) == "table" and tm.started then
+          h.info("tmux has not named a client terminal yet; math.renderer = \"auto\" turns math images on once a kitty or Ghostty client is seen")
+        else
+          h.info("tmux has not been asked for its client terminal yet (it is asked on the first image or display-math render); math.renderer = \"auto\" turns math images on once tmux names kitty or Ghostty")
+        end
+      else
+        h.info("the terminal is not kitty or Ghostty, so math.renderer = \"auto\" shows math as text"
+          .. " (\"image\" skips this check)")
+      end
       said = true
     end
     if vim.api.nvim_ui_send == nil then
@@ -546,6 +596,13 @@ function M._images(h)
     h.info("images: libjupynvim is still being opened for the first time; run :checkhealth jupynvim again")
     return
   end
+  local Image = package.loaded["jupynvim.notebook.image"]
+  local J = package.loaded["jupynvim"]
+  local ir = type(J) == "table" and type(J.config) == "table" and J.config.image_renderer or "placeholder"
+  if ir == "placeholder" and tui_no_rgb() and not known_other_terminal(Image) then
+    h.warn("images: 'termguicolors' is off (Kitty/Ghostty Unicode placeholders need 24-bit RGB); images show as text",
+      TGC_ADVICE)
+  end
   if state ~= "ok" then
     h.info("images: PNG only without libjupynvim (other formats, SVG and text mode need it)")
     return
@@ -563,7 +620,6 @@ function M._images(h)
       { "Update libjupynvim: :JupynvimInstall, or cargo build --release in core/" })
   end
   M._fonts(h)
-  local Image = package.loaded["jupynvim.notebook.image"]
   if type(Image) ~= "table" or type(Image.stats) ~= "function" then
     h.info("terminal: no notebook has drawn an image in this session yet (cell, scale and medium are read then)")
     return

@@ -153,6 +153,21 @@ do
   chk("P4 allow-passthrough all and no client", all and all.passthrough == "all" and #all.clients == 0, vim.inspect(all))
   local weird = T.parse("S\t$1\t1\t0\t1\t0\t3.5a\t1\t1\tbogus\n")
   chk("P5 a value that is not on, all or off counts as allowed", weird and weird.passthrough == "", vim.inspect(weird))
+
+  -- P6: 6-field client_termname fallback when client_termtype is empty (e.g. over SSH before/without XTVERSION)
+  local fk = T.parse("S\t$7\t1\t0\t1\t0\t3.5a\t1\t1\ton\nC\t101\t/dev/pts/1\t\t1000\txterm-kitty\n")
+  chk("P6a empty client_termtype with xterm-kitty client_termname names kitty (xterm-kitty) and unnamed == 0",
+    fk and #fk.names == 1 and fk.names[1] == "kitty (xterm-kitty)" and fk.unnamed == 0
+      and fk.clients[1].termname == "xterm-kitty", vim.inspect(fk))
+  local fg = T.parse("S\t$7\t1\t0\t1\t0\t3.5a\t1\t1\ton\nC\t102\t/dev/pts/2\t\t1000\txterm-ghostty\n")
+  chk("P6b empty client_termtype with xterm-ghostty client_termname names xterm-ghostty and unnamed == 0",
+    fg and #fg.names == 1 and fg.names[1] == "xterm-ghostty" and fg.unnamed == 0, vim.inspect(fg))
+  local fx = T.parse("S\t$7\t1\t0\t1\t0\t3.5a\t1\t1\ton\nC\t103\t/dev/pts/3\t\t1000\txterm-256color\n")
+  chk("P6c empty client_termtype with xterm-256color client_termname stays unnamed so XTVERSION polling continues",
+    fx and #fx.names == 0 and fx.unnamed == 1 and fx.clients[1].termname == "xterm-256color", vim.inspect(fx))
+  local fo = T.parse("S\t$7\t1\t0\t1\t0\t3.5a\t1\t1\ton\nC\t104\t/dev/pts/4\tiTerm2 3.5\t1000\txterm-kitty\n")
+  chk("P6d non-empty client_termtype overrides client_termname",
+    fo and #fo.names == 1 and fo.names[1] == "iTerm2 3.5" and fo.unnamed == 0, vim.inspect(fo))
 end
 
 -- ══ H. what hides the pane ════════════════════════════════════════════════
@@ -959,8 +974,41 @@ do
   -- the names feed the identity
   Image._set_client_names({ "ghostty 1.3.1" })
   chk("I17 the clients' names give the identity: ghostty is kitty", (Image.identity()) == "kitty", tostring((Image.identity())))
+  Image._set_client_names({ "kitty (xterm-kitty)" })
+  chk("I17a bridged client_termname kitty (xterm-kitty) gives kitty", (Image.identity()) == "kitty", tostring((Image.identity())))
+  Image._set_client_names({ "xterm-ghostty" })
+  chk("I17b client_termname xterm-ghostty gives kitty", (Image.identity()) == "kitty", tostring((Image.identity())))
   Image._set_client_names({ "ghostty 1.3.1", "iTerm2 3.5" })
   chk("I18 one client that is another terminal: other", (Image.identity()) == "other", tostring((Image.identity())))
+  do
+    local saved_env = { TERM = vim.env.TERM, TERM_PROGRAM = vim.env.TERM_PROGRAM,
+                        KITTY_WINDOW_ID = vim.env.KITTY_WINDOW_ID, GHOSTTY_RESOURCES_DIR = vim.env.GHOSTTY_RESOURCES_DIR }
+    vim.env.TERM = "tmux-256color"
+    vim.env.TERM_PROGRAM, vim.env.KITTY_WINDOW_ID, vim.env.GHOSTTY_RESOURCES_DIR = nil, nil, nil
+    Image._set_client_names({})
+    chk("I18a empty names under TERM=tmux-256color gives unknown", (Image.identity()) == "unknown", tostring((Image.identity())))
+    -- scripted tmux: xterm-256color client_termname arms pending retries until xterm-kitty arrives
+    local real_pms, real_gap = T.PENDING_MS, T.GAP_MS
+    T.PENDING_MS, T.GAP_MS = 40, 20
+    local pdir = new_state({
+      clients = { { client_pid = "301", client_tty = "/dev/pts/9", client_termtype = "",
+                    client_created = "1000", client_termname = "xterm-256color" } },
+    })
+    T.stop()
+    T._img = Image
+    T.start()
+    local q0 = wait(function() return T.state.known and queries(pdir) >= 2 end, 3000)
+    local stayed_unknown = T.state.unnamed == 1 and (Image.identity()) == "unknown"
+    change(function(st) st.clients[1].client_termname = "xterm-kitty" end, pdir)
+    local resolved = wait(function() return (Image.identity()) == "kitty" and T.state.unnamed == 0 end, 3000)
+    chk("I18b xterm-256color client_termname retries polling until kitty client_termname resolves identity",
+      q0 and stayed_unknown and resolved,
+      vim.inspect({ q0 = q0, stayed_unknown = stayed_unknown, resolved = resolved, st = T.state }))
+    T.remove_hooks()
+    T.stop()
+    T.PENDING_MS, T.GAP_MS = real_pms, real_gap
+    for k, v in pairs(saved_env) do vim.env[k] = v end
+  end
   Image._set_client_names({})
 
   -- the first answer is waited for before a question (identity and option are in it)
